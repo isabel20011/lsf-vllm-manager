@@ -1,0 +1,12 @@
+{
+  "queue": "CHANGE_ME",
+  "cores": 4,
+  "host": "",
+  "image": "/shared/images/vllm-cpu.sif",
+  "model": "/shared/models/tiny-model",
+  "model_name": "lsf-cpu-poc",
+  "port": 18080,
+  "max_model_len": 512,
+  "cpu_kvcache_gb": 1,
+  "runlimit": "00:30"
+}
