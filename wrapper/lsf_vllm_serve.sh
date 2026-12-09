@@ -1,0 +1,29 @@
+#!/bin/bash
+set -euo pipefail
+root=$1 image=$2 mode=$3 profile=$4
+[[ "$profile" =~ ^[A-Za-z0-9_.-]+$ ]] || exit 2
+[[ "${LSB_JOBID:-}" =~ ^[0-9]+$ ]] || { echo "LSF job required"; exit 2; }
+test -r "$image"
+host=$(hostname -i | awk '{print $1}')
+# Use a per-job port supplied by LSF/site policy if available.
+port=${VLLM_PORT:-$((9610 + LSB_JOBID % 10000))}
+if ss -ltnH "sport = :$port" | grep -q .; then
+  echo "Port already in use: $port"; exit 1
+fi
+mkdir -p "$root/registry" "$root/logs"
+record="$root/registry/$LSB_JOBID.json"
+rm -f "$record"
+args=()
+if [[ "$mode" == gpu ]]; then args+=(--nv); fi
+if [[ "$mode" != mock ]]; then
+  test -r "$root/profiles/$profile.yaml"
+  if grep -Eq '^distributed[-_]executor[-_]backend:.*ray' "$root/profiles/$profile.yaml"; then
+    echo "Multi-node Ray is not supported in this PoC"; exit 2
+  fi
+fi
+# Publish candidate only; controller must validate LSF RUN and HTTP health.
+printf '{"job_id":"%s","host":"%s","port":%s,"model_name":"%s","mode":"%s"}\n' "$LSB_JOBID" "$host" "$port" "$profile" "$mode" > "$record.tmp"
+mv "$record.tmp" "$record"
+export SINGULARITYENV_HF_HUB_OFFLINE=1
+export SINGULARITYENV_TRANSFORMERS_OFFLINE=1
+exec singularity exec "${args[@]}" -B "$root:$root" -B /tmp:/tmp -B /run:/run "$image" bash "$root/wrapper/lsf_serve_model.sh" "$root" "$mode" "$profile" "$host" "$port"
