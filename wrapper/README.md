@@ -6,6 +6,10 @@
 
 **1차 인프라 PoC 완료 (2026-12-09, 사용자 제공 HPC 테스트 결과 기준).** 기존 GPU용 vLLM v0.33.0 SIF에서 GPU 요청 및 --nv 없이 Python Mock HTTP 서버를 실행하여 Job 제출, 실행, 탐색, 통신, 종료를 검증했다. 실제 CPU/GPU vLLM 추론 및 자동 복구는 미검증/미구현이다. 기존 운영 스크립트는 수정하지 않는다.
 
+## 변경 사항 (2026-12-10)
+
+기존 Profile 경로 재사용 및 settings.csh 자동 로딩을 구현했다. 기존 HPC 설정 파일에 profile_dir을 한 번 추가하고 shared_root가 신규 코드 위치를 가리키는지 확인한다. 이전 PoC 결과는 변경 전 코드 기준이며 변경 후 HPC 재검증은 필요하다. 이전 poc/ 코드는 제거한다.
+
 ## 2. 아키텍처
 
 현재:
@@ -35,7 +39,6 @@ Controller는 제어 경로이며 추론 요청 경로가 아니다.
 lsf-vllm-manager/
 ├── README.md
 ├── docs/
-├── poc/                         # 이전 방식, 이번 테스트 미사용
 ├── wrapper/
 │   ├── README.md
 │   ├── settings.example.csh
@@ -77,6 +80,7 @@ vi wrapper/settings.csh
 set singularity_env = "/path/to/singularity/env.csh"
 set lsf_env = "/path/to/lsf/conf/cshrc.lsf"
 set shared_root = "/path/to/shared/lsf-vllm-manager"
+set profile_dir = "/path/to/existing/vllm/profiles"
 set image = "/path/to/existing/vllm.sif"
 set queue = "normal"
 set slots = 4
@@ -85,6 +89,7 @@ set slots = 4
 - singularity_env: 기존 VS Code Wrapper에서 사용하는 csh용 Singularity 환경 파일.
 - lsf_env: 대상 LSF 클러스터의 cshrc.lsf.
 - shared_root: 제출/실행 서버에서 동일 절대 경로로 접근 가능한 NFS 프로젝트 경로.
+- profile_dir: 기존 운영 Profile 디렉터리의 절대 경로. 복사 없이 읽기 전용 bind로 재사용.
 - image: 기존 vLLM v0.33.0 SIF 절대 경로.
 - queue: normal. slots: 4 (물리 코어 독점 보장은 아님).
 
@@ -93,7 +98,9 @@ set slots = 4
 ### 4.2 [run_vllm.sh](run_vllm.sh) — 제출 Wrapper
 
 ```csh
-source "$LSF_VLLM_SETTINGS"
+set script_path = "`readlink -f "$0"`"
+set settings_file = "$script_path:h/settings.csh"
+source "$settings_file"
 source "$singularity_env"
 source "$lsf_env"
 set mode = "$argv[1]"
@@ -105,7 +112,7 @@ mock/cpu 모드는 GPU를 요청하지 않는다. gpu 모드는 세 번째 인�
 
 ```csh
 mkdir -p "$shared_root/logs" "$shared_root/registry"
-bsub -q "$queue" -n "$slots" -R "span[hosts=1]" -W 00:30 -J "vllm_$profile" -o "$shared_root/logs/%J.out" -e "$shared_root/logs/%J.err" $gpu_args:q bash "$shared_root/wrapper/lsf_vllm_serve.sh" "$shared_root" "$image" "$mode" "$profile"
+bsub -q "$queue" -n "$slots" -R "span[hosts=1]" -W 00:30 -J "vllm_$profile" -o "$shared_root/logs/%J.out" -e "$shared_root/logs/%J.err" $gpu_args:q bash "$shared_root/wrapper/lsf_vllm_serve.sh" "$shared_root" "$image" "$mode" "$profile" "$profile_dir"
 exit $status
 ```
 
@@ -126,7 +133,8 @@ exit $status
 
 ```bash
 set -euo pipefail
-root=$1 image=$2 mode=$3 profile=$4
+root=$1 image=$2 mode=$3 profile=$4 profile_dir=$5
+model_conf="$profile_dir/$profile.yaml"
 [[ "$profile" =~ ^[A-Za-z0-9_.-]+$ ]] || exit 2
 [[ "${LSB_JOBID:-}" =~ ^[0-9]+$ ]] || { echo "LSF job required"; exit 2; }
 test -r "$image"
@@ -139,7 +147,7 @@ fi
 
 LSB_JOBID는 LSF가 제공한다. hostname -i의 첫 번째 값을 사용한다. 기본 Port는 9610 + Job ID % 10000이며 VLLM_PORT로 재정의 가능하다. 예시 Job ID 10501이면 10111이다. 충돌 시 종료하며 재탐색/원자적 예약은 아직 없다.
 
-GPU 모드에서만 --nv를 추가한다. mock 이외에는 profiles/PROFILE.yaml 존재 여부를 확인하고 Ray 설정을 단순 문자열 검사로 제한한다.
+GPU 모드에서만 --nv를 추가한다. CPU/GPU 모드에서는 args+=(-B "$profile_dir:$profile_dir:ro")로 기존 Profile 디렉터리를 읽기 전용 bind한다. Mock은 Profile 파일 및 bind가 필요하지 않다. mock 이외에는 기존 profile_dir/PROFILE.yaml 존재 및 읽기 권한를 확인하고 Ray 설정을 단순 문자열 검사로 제한한다.
 
 ```bash
 record="$root/registry/$LSB_JOBID.json"
@@ -152,7 +160,7 @@ Registry는 Singularity 실행 전에 작성되는 후보 정보다. 임시 파�
 ```bash
 export SINGULARITYENV_HF_HUB_OFFLINE=1
 export SINGULARITYENV_TRANSFORMERS_OFFLINE=1
-exec singularity exec "${args[@]}" -B "$root:$root" -B /tmp:/tmp -B /run:/run "$image" bash "$root/wrapper/lsf_serve_model.sh" "$root" "$mode" "$profile" "$host" "$port"
+exec singularity exec "${args[@]}" -B "$root:$root" -B /tmp:/tmp -B /run:/run "$image" bash "$root/wrapper/lsf_serve_model.sh" "$root" "$mode" "$profile" "$host" "$port" "$model_conf"
 ```
 
 NFS 프로젝트 경로 및 /tmp, /run을 bind하고 오프라인 환경변수를 전달한다. 기존 모델별 cache, 추가 bind 및 stable-version 이미지 선택은 아직 반영하지 않았다.
@@ -160,11 +168,11 @@ NFS 프로젝트 경로 및 /tmp, /run을 bind하고 오프라인 환경변수�
 ### 4.4 [lsf_serve_model.sh](lsf_serve_model.sh) — 컨테이너 내부 실행
 
 ```bash
-root=$1 mode=$2 profile=$3 host=$4 port=$5
+root=$1 mode=$2 profile=$3 host=$4 port=$5 model_conf=$6
 if [[ "$mode" == mock ]]; then
   exec python3 "$root/wrapper/mock_api.py" "$host" "$port" "$profile"
 fi
-exec vllm serve --config "$root/profiles/$profile.yaml" --port "$port" --host "$host"
+exec vllm serve --config "$model_conf" --port "$port" --host "$host"
 ```
 
 기존 운영 스크립트의 background 실행(&) 및 exit 0과 달리 exec로 서비스 프로세스를 foreground 실행하여 Job 수명과 서비스 수명을 연계한다. Mock에서 bkill에 따른 프로세스 종료를 검증했다. 실제 vLLM에서는 추가 검증이 필요하다.
@@ -231,11 +239,10 @@ SIF 및 모델 가중치는 소스 압축 파일에 포함되지 않는다. 4.1�
 
 csh 기준:
 ```csh
-setenv LSF_VLLM_SETTINGS "$PWD/wrapper/settings.csh"
 csh -x wrapper/run_vllm.sh mock lsf-infra-poc
 ```
 
-Bash에서는 export LSF_VLLM_SETTINGS="$PWD/wrapper/settings.csh" 사용. -x는 디버그 옵션으로 생략 가능하다.
+run_vllm.sh가 자신의 위치를 readlink -f로 확인하여 같은 디렉터리의 settings.csh를 자동 source한다. 별도 setenv/export/source 불필요. -x는 디버그 옵션으로 생략 가능하다.
 
 예상: Job <10501> is submitted to queue <normal>.
 
@@ -374,7 +381,7 @@ csh wrapper/run_vllm.sh cpu PROFILE
 csh wrapper/run_vllm.sh gpu PROFILE 4
 ```
 
-profiles/PROFILE.yaml의 served-model-name은 Discovery가 기대하는 PROFILE과 일치해야 한다. 모델 경로 bind, cache, GPU 격리 및 CUDA_VISIBLE_DEVICES 전달, 메모리 요청, Ray 다중 노드 지원은 추가 검증/개발 대상이다.
+기존 profile_dir/PROFILE.yaml의 served-model-name은 Discovery가 기대하는 PROFILE과 일치해야 한다. 모델 경로 bind, cache, GPU 격리 및 CUDA_VISIBLE_DEVICES 전달, 메모리 요청, Ray 다중 노드 지원은 추가 검증/개발 대상이다.
 
 실제 정상 모델의 LiteLLM 설정 예시 (운영 설정 구조 확인 후 적용):
 ```yaml
