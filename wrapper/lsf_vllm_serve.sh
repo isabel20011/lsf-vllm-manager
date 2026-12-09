@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
-root=$1 image=$2 mode=$3 profile=$4
+root=$1 image=$2 mode=$3 profile=$4 profile_dir=$5
+model_conf="$profile_dir/$profile.yaml"
 [[ "$profile" =~ ^[A-Za-z0-9_.-]+$ ]] || exit 2
 [[ "${LSB_JOBID:-}" =~ ^[0-9]+$ ]] || { echo "LSF job required"; exit 2; }
 test -r "$image"
@@ -16,8 +17,9 @@ rm -f "$record"
 args=()
 if [[ "$mode" == gpu ]]; then args+=(--nv); fi
 if [[ "$mode" != mock ]]; then
-  test -r "$root/profiles/$profile.yaml"
-  if grep -Eq '^distributed[-_]executor[-_]backend:.*ray' "$root/profiles/$profile.yaml"; then
+  [[ "$profile_dir" == /* && -r "$model_conf" ]] || { echo "Profile not readable: $model_conf"; exit 2; }
+  args+=(-B "$profile_dir:$profile_dir:ro")
+  if grep -Eq '^distributed[-_]executor[-_]backend:.*ray' "$model_conf"; then
     echo "Multi-node Ray is not supported in this PoC"; exit 2
   fi
 fi
@@ -26,4 +28,4 @@ printf '{"job_id":"%s","host":"%s","port":%s,"model_name":"%s","mode":"%s"}\n' "
 mv "$record.tmp" "$record"
 export SINGULARITYENV_HF_HUB_OFFLINE=1
 export SINGULARITYENV_TRANSFORMERS_OFFLINE=1
-exec singularity exec "${args[@]}" -B "$root:$root" -B /tmp:/tmp -B /run:/run "$image" bash "$root/wrapper/lsf_serve_model.sh" "$root" "$mode" "$profile" "$host" "$port"
+exec singularity exec "${args[@]}" -B "$root:$root" -B /tmp:/tmp -B /run:/run "$image" bash "$root/wrapper/lsf_serve_model.sh" "$root" "$mode" "$profile" "$host" "$port" "$model_conf"
