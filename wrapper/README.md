@@ -1,22 +1,407 @@
-# LSF wrapper v2 — hybrid K3s/LSF
-Supersedes the standalone poc/ execution design. Existing production scripts are not modified. This is an initial single-host PoC, not a production controller.
+# LSF 기반 vLLM 서비스 운영 환경 — Wrapper PoC
 
-## Setup
-Copy repository to shared NFS accessible at the same path from submit and execution hosts. Copy wrapper/settings.example.csh to wrapper/settings.csh and edit paths. Existing Singularity environment and LSF cshrc are sourced on submission. Confirm execution host inherits them. Set LSF_VLLM_SETTINGS to the absolute settings.csh path (csh: setenv; bash: export). Confirm normal queue and CPU-only host eligibility with administrators. No application profile required. No GPU requested in mock/cpu mode. Existing GPU SIF can be used for mock only if Python works without --nv.
+## 1. 목적 및 현재 상태
 
-## Mock PoC
-csh wrapper/run_vllm.sh mock lsf-infra-poc
+기존 K3s GPU 추론 서비스 중 일부를 LSF로 전환하면서 기존 Singularity 이미지, 모델 Profile, NFS 및 LiteLLM을 재사용한다. K3s와 LSF를 병행 운영하고 기존 사용자 접근 URL을 유지하는 것이 목표다.
+
+**1차 인프라 PoC 완료 (2026-12-09, 사용자 제공 HPC 테스트 결과 기준).** 기존 GPU용 vLLM v0.33.0 SIF에서 GPU 요청 및 --nv 없이 Python Mock HTTP 서버를 실행하여 Job 제출, 실행, 탐색, 통신, 종료를 검증했다. 실제 CPU/GPU vLLM 추론 및 자동 복구는 미검증/미구현이다. 기존 운영 스크립트는 수정하지 않는다.
+
+## 2. 아키텍처
+
+현재:
+```text
+Submission Host: run_vllm.sh
+  -> bsub -> LSF Scheduler (normal queue)
+  -> Execution Host: lsf_vllm_serve.sh
+       -> NFS registry/JOBID.json
+       -> Singularity exec -> lsf_serve_model.sh -> mock_api.py
+Submission Host: discover.py -> registry + bjobs + HTTP
+K3s LiteLLM Pod -> HTTP /health -> LSF Execution Host (검증 완료)
+```
+
+목표:
+```text
+사용자 -> GW -> vLLM Proxy -> 기존 LiteLLM 1.82.1
+                              |-> 기존 K3s vLLM
+                              |-> LSF vLLM (Host IP:Port)
+K3s Kopf Controller (향후) -> LSF Job 관리 / NFS Registry
+                          -> Health / Replica / Self-healing / Route 관리
+```
+Controller는 제어 경로이며 추론 요청 경로가 아니다.
+
+## 3. 파일 구성
+
+```text
+lsf-vllm-manager/
+├── README.md
+├── docs/
+├── poc/                         # 이전 방식, 이번 테스트 미사용
+├── wrapper/
+│   ├── README.md
+│   ├── settings.example.csh
+│   ├── settings.csh             # 로컬 생성, Git 제외
+│   ├── run_vllm.sh
+│   ├── lsf_vllm_serve.sh
+│   ├── lsf_serve_model.sh
+│   ├── mock_api.py
+│   ├── discover.py
+│   └── .gitignore
+├── logs/                        # 실행 시 생성
+│   ├── JOBID.out
+│   └── JOBID.err
+└── registry/                    # 실행 시 생성
+    └── JOBID.json
+```
+
+| 파일 | 실행 위치 | 역할 |
+|---|---|---|
+| settings.csh | 제출 서버 | 사내 경로 및 실행 설정 |
+| run_vllm.sh | 제출 서버 | csh 환경 로딩, bsub |
+| lsf_vllm_serve.sh | 실행 서버 | IP/Port 결정, Registry 생성, Singularity 실행 |
+| lsf_serve_model.sh | 컨테이너 | Mock 또는 vLLM 실행 |
+| mock_api.py | 컨테이너 | Python HTTP 테스트 API |
+| discover.py | LSF CLI 사용 가능한 서버 | Job, Host, HTTP, 모델명 검증 |
+| settings.example.csh | 설정 템플릿 | 로컬 복사 후 수정 |
+| .gitignore | Git | settings.csh, __pycache__ 제외 |
+
+## 4. 파일별 코드 및 동작
+
+### 4.1 settings.csh — 사용자 수정 대상
+
+```sh
+cp wrapper/settings.example.csh wrapper/settings.csh
+vi wrapper/settings.csh
+```
+
+```csh
+set singularity_env = "/path/to/singularity/env.csh"
+set lsf_env = "/path/to/lsf/conf/cshrc.lsf"
+set shared_root = "/path/to/shared/lsf-vllm-manager"
+set image = "/path/to/existing/vllm.sif"
+set queue = "normal"
+set slots = 4
+```
+
+- singularity_env: 기존 VS Code Wrapper에서 사용하는 csh용 Singularity 환경 파일.
+- lsf_env: 대상 LSF 클러스터의 cshrc.lsf.
+- shared_root: 제출/실행 서버에서 동일 절대 경로로 접근 가능한 NFS 프로젝트 경로.
+- image: 기존 vLLM v0.33.0 SIF 절대 경로.
+- queue: normal. slots: 4 (물리 코어 독점 보장은 아님).
+
+주의: Bash의 export 문법으로 작성된 singularity.env를 csh에서 source하면 export: command not found가 발생한다. csh용 env.csh를 사용한다. 실제 사내 경로는 공개 저장소에 기록하지 않는다.
+
+### 4.2 [run_vllm.sh](run_vllm.sh) — 제출 Wrapper
+
+```csh
+source "$LSF_VLLM_SETTINGS"
+source "$singularity_env"
+source "$lsf_env"
+set mode = "$argv[1]"
+set profile = "$argv[2]"
+set gpu_args = ()
+```
+
+mock/cpu 모드는 GPU를 요청하지 않는다. gpu 모드는 세 번째 인자로 GPU 수를 받아 -gpu "num=N:mode=exclusive_process"를 추가한다. GPU 미요청만으로 CPU 전용 호스트 배치를 보장하지는 않는다.
+
+```csh
+mkdir -p "$shared_root/logs" "$shared_root/registry"
+bsub -q "$queue" -n "$slots" -R "span[hosts=1]" -W 00:30 -J "vllm_$profile" -o "$shared_root/logs/%J.out" -e "$shared_root/logs/%J.err" $gpu_args:q bash "$shared_root/wrapper/lsf_vllm_serve.sh" "$shared_root" "$image" "$mode" "$profile"
+exit $status
+```
+
+| 옵션 | 의미 |
+|---|---|
+| -q | Queue |
+| -n | Slot 수 |
+| -R "span[hosts=1]" | 단일 호스트 할당 |
+| -W 00:30 | PoC 실행 시간 제한 30분 |
+| -J | Job 이름 |
+| -o / -e | stdout / stderr 파일 |
+| %J | Job ID 치환 |
+| -gpu | GPU 모드에서만 요청 |
+
+기존 VS Code Wrapper의 -Is Interactive Job과 달리 Batch Job으로 제출한다. 별도 Application Profile은 사용하지 않는다.
+
+### 4.3 [lsf_vllm_serve.sh](lsf_vllm_serve.sh) — 실행 호스트 초기화
+
+```bash
+set -euo pipefail
+root=$1 image=$2 mode=$3 profile=$4
+[[ "$profile" =~ ^[A-Za-z0-9_.-]+$ ]] || exit 2
+[[ "${LSB_JOBID:-}" =~ ^[0-9]+$ ]] || { echo "LSF job required"; exit 2; }
+test -r "$image"
+host=$(hostname -i | awk '{print $1}')
+port=${VLLM_PORT:-$((9610 + LSB_JOBID % 10000))}
+if ss -ltnH "sport = :$port" | grep -q .; then
+  echo "Port already in use: $port"; exit 1
+fi
+```
+
+LSB_JOBID는 LSF가 제공한다. hostname -i의 첫 번째 값을 사용한다. 기본 Port는 9610 + Job ID % 10000이며 VLLM_PORT로 재정의 가능하다. 예시 Job ID 10501이면 10111이다. 충돌 시 종료하며 재탐색/원자적 예약은 아직 없다.
+
+GPU 모드에서만 --nv를 추가한다. mock 이외에는 profiles/PROFILE.yaml 존재 여부를 확인하고 Ray 설정을 단순 문자열 검사로 제한한다.
+
+```bash
+record="$root/registry/$LSB_JOBID.json"
+printf '{"job_id":"%s","host":"%s","port":%s,"model_name":"%s","mode":"%s"}\n' "$LSB_JOBID" "$host" "$port" "$profile" "$mode" > "$record.tmp"
+mv "$record.tmp" "$record"
+```
+
+Registry는 Singularity 실행 전에 작성되는 후보 정보다. 임시 파일 작성 후 rename하여 불완전한 JSON 조회를 방지한다. 실제 준비 완료 여부는 별도 검증해야 한다.
+
+```bash
+export SINGULARITYENV_HF_HUB_OFFLINE=1
+export SINGULARITYENV_TRANSFORMERS_OFFLINE=1
+exec singularity exec "${args[@]}" -B "$root:$root" -B /tmp:/tmp -B /run:/run "$image" bash "$root/wrapper/lsf_serve_model.sh" "$root" "$mode" "$profile" "$host" "$port"
+```
+
+NFS 프로젝트 경로 및 /tmp, /run을 bind하고 오프라인 환경변수를 전달한다. 기존 모델별 cache, 추가 bind 및 stable-version 이미지 선택은 아직 반영하지 않았다.
+
+### 4.4 [lsf_serve_model.sh](lsf_serve_model.sh) — 컨테이너 내부 실행
+
+```bash
+root=$1 mode=$2 profile=$3 host=$4 port=$5
+if [[ "$mode" == mock ]]; then
+  exec python3 "$root/wrapper/mock_api.py" "$host" "$port" "$profile"
+fi
+exec vllm serve --config "$root/profiles/$profile.yaml" --port "$port" --host "$host"
+```
+
+기존 운영 스크립트의 background 실행(&) 및 exit 0과 달리 exec로 서비스 프로세스를 foreground 실행하여 Job 수명과 서비스 수명을 연계한다. Mock에서 bkill에 따른 프로세스 종료를 검증했다. 실제 vLLM에서는 추가 검증이 필요하다.
+
+### 4.5 [mock_api.py](mock_api.py) — 테스트 API
+
+Python 표준 라이브러리 http.server 사용. 별도 패키지 설치 불필요.
+
+| API | 결과 |
+|---|---|
+| GET /health | HTTP 200, 빈 본문 |
+| GET /v1/models | 모델명 및 mock:true JSON |
+| POST 요청 | HTTP 501, 추론 미지원 |
+| 기타 GET | HTTP 404 |
+
+```python
+HTTPServer((host,int(port)),Handler).serve_forever()
+```
+
+시작 로그는 없으며 HTTP 요청 로그는 기본 stderr에 기록된다. 운영 모델로 등록하지 않는다.
+
+### 4.6 [discover.py](discover.py) — 수동 Discovery 및 Health Check
+
+```sh
+python3 wrapper/discover.py "$PWD" JOBID
+```
+
+첫 번째 인자는 프로젝트 절대 경로, 두 번째는 LSF Job ID (Linux PID나 Port가 아님).
+
+1. registry/JOBID.json 읽기 및 Job ID 일치 확인.
+2. bjobs -noheader -o "stat exec_host" JOBID 실행.
+3. RUN 상태 및 단일 실행 Host 확인.
+4. Hostname DNS 조회 결과와 Registry IP 비교.
+5. GET /health (timeout 5초) HTTP 200 확인.
+6. GET /v1/models에서 모델명 일치 확인.
+7. endpoint를 추가한 JSON 출력. mock이면 stderr에 경고 출력.
+
+```python
+fields = subprocess.check_output(["bjobs","-noheader","-o","stat exec_host",job],universal_newlines=True).split()
+if len(fields)!=2 or fields[0]!="RUN":
+    raise SystemExit("Job not RUN or ambiguous host")
+```
+
+Job 종료 후 Registry가 남아 있어도 정상 Endpoint로 반환하지 않는다. 현재는 단일 Job을 수동 조회하며 자동 감시/정리 기능은 없다.
+
+## 5. 설치 및 실행 절차
+
+### STEP 1. 소스코드 반입
+
+[main.tar.gz 다운로드](https://github.com/isabel20011/lsf-vllm-manager/archive/refs/heads/main.tar.gz)
+
+승인된 FTP 반입 절차로 NFS 공유 경로에 복사한다.
+
+```sh
+tar -xzvf lsf-vllm-manager-main.tar.gz
+cd lsf-vllm-manager-main
+cp wrapper/settings.example.csh wrapper/settings.csh
+vi wrapper/settings.csh
+```
+
+SIF 및 모델 가중치는 소스 압축 파일에 포함되지 않는다. 4.1에 따라 설정한다.
+
+### STEP 2. 환경 설정 및 Job 제출
+
+csh 기준:
+```csh
+setenv LSF_VLLM_SETTINGS "$PWD/wrapper/settings.csh"
+csh -x wrapper/run_vllm.sh mock lsf-infra-poc
+```
+
+Bash에서는 export LSF_VLLM_SETTINGS="$PWD/wrapper/settings.csh" 사용. -x는 디버그 옵션으로 생략 가능하다.
+
+예상: Job <10501> is submitted to queue <normal>.
+
+이하 10501, HOST, PORT, EXEC_HOST, PID, namespace, litellm-pod는 예시/자리표시자이며 실제 값으로 대체한다. 명령어는 프로젝트 최상위 경로 기준이다.
+
+### STEP 3. Job 및 로그 조회
+
+```sh
 bjobs
-python3 wrapper/discover.py /path/to/shared/lsf-vllm-manager JOBID
-bkill JOBID
+bjobs -l 10501
+bpeek 10501
+ls -al logs/
+tail -f logs/10501.out logs/10501.err
+```
 
-The mock supports /health and /v1/models only; no inference and no production LiteLLM registration. Test reachability from existing LiteLLM pod separately. Job RUNLIMIT is 30 minutes. Registry files are candidates, may remain after termination, and must not be trusted without job and health checks. Port selection is provisional, not atomic; collisions can fail the job. hostname -i first IPv4 must be routable and match LSF host DNS. Shared root and model paths must be mounted; additional model/cache bind mounts from existing scripts need local verification.
+PEND이면 bjobs -p 10501, 종료 이력은 bjobs -a 10501 및 bhist -l 10501로 확인한다. 실행 중 로그 파일이 비어 있을 수 있다. bpeek로 확인하며 LSF 출력 저장 정책에 따라 종료 후 파일에 기록될 수 있다. 실제 테스트에서는 두 로그 파일이 생성되었으나 내용은 비어 있었다. 로그 전달 방식은 추가 확인 필요.
 
-## CPU/GPU
-Set image to a CPU-built SIF for cpu mode and place CPU-compatible YAML in profiles/; use csh wrapper/run_vllm.sh cpu PROFILE. For GPU use existing SIF and csh wrapper/run_vllm.sh gpu PROFILE 4 after GPU migration. Profile must expose served-model-name matching PROFILE for discovery. Existing stable-version selection, debug and model-specific cache env are not yet reproduced; select image explicitly. No multi-node Ray or SSH worker launch. GPU isolation and CUDA_VISIBLE_DEVICES propagation need verification.
+### STEP 4. Registry 및 HTTP 확인
 
-## LiteLLM 1.82.1
-Existing K3s deployment remains. First verify Pod-to-LSF reachability. For actual healthy model only, add model_list entry with model_name PROFILE, litellm_params.model openai/PROFILE, api_base http://HOST:PORT/v1, api_key according to backend policy. Review existing config ownership and reload mechanism; no automatic mutation of production config. Dynamic model API requires checking DB/admin settings. Do not register mock.
+```sh
+cat registry/10501.json
+curl -i --max-time 5 http://HOST:PORT/health
+curl -s --max-time 5 http://HOST:PORT/v1/models
+```
 
-## Next
-Kopf controller in existing K3s: CRD desired state, LSF adapter, periodic reconciliation, health, route lifecycle. LSF rerun/requeue policy requires admin verification. Controller LSF authentication, NFS mount, dependencies and offline image packaging remain future work. No production scripts or internal paths committed. No real HPC execution test performed.
+Registry 예시 (실제 사내 IP 아님):
+```json
+{"job_id":"10501","host":"192.0.2.21","port":10111,"model_name":"lsf-infra-poc","mode":"mock"}
+```
+
+정상 결과: HTTP/1.0 200 OK 및 다음 JSON.
+```json
+{"object":"list","data":[{"id":"lsf-infra-poc","object":"model","mock":true}]}
+```
+
+### STEP 5. 실행 서버 프로세스 확인
+
+```sh
+ssh EXEC_HOST
+ps -ef | grep -i singularity
+ps -ef | grep '[m]ock_api.py'
+ss -ltnp | grep PORT
+pstree -aps PID
+```
+
+Singularity runtime parent, Python 프로세스 및 LISTEN 확인. pstree -aps는 상위 프로세스 관계 확인용이다. PID는 실제 Python PID로 변경한다.
+
+### STEP 6. Discovery 확인
+
+LSF CLI 사용 가능한 서버의 프로젝트 최상위 경로에서:
+```sh
+python3 wrapper/discover.py "$PWD" 10501
+```
+
+정상: Registry 필드 및 endpoint 반환, MOCK ONLY: do not register as production model 출력.
+
+### STEP 7. 기존 K3s LiteLLM Pod에서 접근 확인
+
+```sh
+kubectl exec -n NAMESPACE LITELLM_POD -- python3 -c "import urllib.request; print(urllib.request.urlopen('http://HOST:PORT/health', timeout=5).status)"
+```
+
+실제 결과: 200. Pod에서 직접 HTTP 호출한 것이므로 LiteLLM 모델 등록/라우팅 성공을 의미하지 않는다.
+
+### STEP 8. Job 종료 및 서비스 정리 검증
+
+```sh
+bkill 10501
+bjobs -a 10501
+```
+
+실행 서버에서 해당 PID 및 Port 확인:
+```sh
+ps -p PID
+ss -ltnp | grep PORT
+```
+
+제출 서버에서:
+```sh
+curl -i --max-time 5 http://HOST:PORT/health
+python3 wrapper/discover.py "$PWD" 10501
+```
+
+실제 결과: EXIT, Python 프로세스 조회 불가, Connection refused, Job not RUN or ambiguous host. Registry 자동 삭제는 미구현이다. 종료 후 Port 자체의 ss 재확인 결과는 별도로 보고되지 않았다.
+
+## 6. 검증 결과
+
+사용자가 수행한 HPC 테스트 결과 기준이며 독립적인 재실행 결과는 아니다.
+
+| 항목 | 결과 | 판정 |
+|---|---|---|
+| LSF 환경 설정 | bsub 실행 가능 | PASS |
+| Job 제출 | Job ID 발급 | PASS |
+| 실행 서버 할당 | Execution Host 확인 | PASS |
+| NFS 접근 | 스크립트 및 Registry 접근 | PASS |
+| Singularity 실행 | Runtime 확인 | PASS |
+| 컨테이너 내부 실행 | Python 프로세스 확인 | PASS |
+| Port 바인딩 | LISTEN 확인 | PASS |
+| Registry 생성 | JSON 확인 | PASS |
+| Health Check | HTTP 200 | PASS |
+| 모델 목록 | JSON 반환 | PASS |
+| Discovery | endpoint 반환 | PASS |
+| K3s-LSF 통신 | LiteLLM Pod HTTP 200 | PASS |
+| Job 종료 | EXIT | PASS |
+| 프로세스 종료 | 조회 불가 | PASS |
+| 종료 후 HTTP | Connection refused | PASS |
+| 종료 후 Discovery | Job not RUN | PASS |
+
+총 16개 인프라 항목 PASS. 로그 내용 확인은 별도 보완 사항이다. 실제 vLLM 추론, GPU 할당, 장애 자동 복구, 장기 운영 및 LiteLLM 라우팅은 검증 범위 밖이다.
+
+## 7. Kubernetes 기능 대응 및 개발 수준
+
+| Kubernetes | LSF 대응 | 상태 |
+|---|---|---|
+| Scheduler / Pod 생성 | LSF / bsub | 검증 |
+| Container Runtime | Singularity | 검증 |
+| Pod 상태 / 삭제 | bjobs / bkill | 검증 |
+| Pod Logs | bpeek / logs | 보완 필요 |
+| Endpoint / Discovery | NFS JSON / discover.py | 수동 검증 |
+| Readiness | HTTP 검사 | 수동 검증 |
+| Liveness | 주기적 Health Check | 미구현 |
+| Deployment / ReplicaSet | Kopf Controller | 미구현 |
+| Self-healing | LSF 정책 + Controller | 미구현 |
+| Routing | 기존 LiteLLM | 네트워크만 검증 |
+| Config / Storage | NFS YAML / NFS | 실제 모델 설정 미검증 |
+| Monitoring | Prometheus / Grafana | 미연동 |
+
+## 8. CPU/GPU 실제 모델 실행 (미검증)
+
+CPU 모드는 CPU 전용 vLLM SIF와 호환 Profile이 필요하다. 기존 GPU SIF에서 Mock 실행 성공은 CPU vLLM 추론 지원을 의미하지 않는다.
+
+```sh
+# settings.csh의 image를 CPU 전용 SIF로 지정
+csh wrapper/run_vllm.sh cpu PROFILE
+# GPU 전환 이후 GPU용 SIF 및 GPU 정책 확인 후
+csh wrapper/run_vllm.sh gpu PROFILE 4
+```
+
+profiles/PROFILE.yaml의 served-model-name은 Discovery가 기대하는 PROFILE과 일치해야 한다. 모델 경로 bind, cache, GPU 격리 및 CUDA_VISIBLE_DEVICES 전달, 메모리 요청, Ray 다중 노드 지원은 추가 검증/개발 대상이다.
+
+실제 정상 모델의 LiteLLM 설정 예시 (운영 설정 구조 확인 후 적용):
+```yaml
+model_list:
+  - model_name: PROFILE
+    litellm_params:
+      model: openai/PROFILE
+      api_base: http://HOST:PORT/v1
+      api_key: EMPTY
+```
+api_key는 실제 백엔드 인증 정책에 맞춰야 한다. Mock 등록 금지. 동적 등록은 DB 및 관리자 API 설정 확인 후 개발한다.
+
+## 9. 한계 및 다음 단계
+
+- 시작/종료 로그 및 오류 진단 보완.
+- 동적 Port 탐색 및 동시 실행 충돌 방지.
+- Registry 자동 정리, Job ID 재사용/재실행 시 오래된 정보 처리.
+- 주기적 Discovery 및 Health Check, Replica/Desired State, 재기동 정책.
+- 30분 RUNLIMIT을 상시 서비스 정책으로 전환하기 위한 관리자 협의.
+- Kopf Controller 및 CRD, RBAC, Deployment, 오프라인 이미지 패키징.
+- Controller에서 LSF CLI 실행 방식 (직접 Client 또는 승인된 SSH 경로), NFS 접근 검증.
+- LSF rerun/requeue 및 GPU 할당 정책 확인.
+- LiteLLM 동적 모델 등록/삭제 및 실제 라우팅 검증.
+- CPU/GPU 실제 추론, 장기 운영, 인증/네트워크 접근 제어, Prometheus/Grafana.
+
+현재 wrapper/.gitignore는 settings.csh 및 __pycache__만 제외한다. logs/, registry/, 실제 profiles/ 및 사내 경로/인증정보를 공개 저장소에 커밋하지 않도록 주의한다.
+
+## 10. 보고용 요약
+
+LSF 기반 서비스 배포 및 관리 인프라 1차 PoC를 완료하였다. 기존 GPU용 vLLM Singularity 이미지 내부에서 Mock HTTP 서비스를 실행하여 LSF Job 제출 및 실행, NFS 기반 Endpoint 정보 수집, 수동 Discovery/Health Check, 기존 K3s LiteLLM Pod와의 네트워크 통신, Job 종료에 따른 서비스 프로세스 정리를 검증하였다. 기존 운영 스크립트는 변경하지 않았다. 향후 자동 상태 감시, 장애 복구, Replica 관리, LiteLLM 동적 연동 및 실제 vLLM 추론 검증을 진행할 예정이다.
