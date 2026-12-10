@@ -24,6 +24,21 @@ csh wrapper/run_vllm.sh gpu gemma4-31b 1
 
 이전 run_vllm.sh에 정규식 작은따옴표가 끊기고 코드가 중복된 결함을 확인하여 전체 파일을 다시 작성했다. HPC 실행 검증은 아직 필요하다. 설정 템플릿, 제출 스크립트, 실행 스크립트를 함께 교체해야 한다.
 
+
+### 배포 후 통합 검증: verify_vllm.py
+
+LSF CLI가 설정된 제출 서버에서 Python 3 표준 라이브러리만으로 실행한다. bjobs가 현재 셸에서 인식되지 않으면 먼저 기존 cshrc.lsf를 source한다.
+
+```sh
+python3 wrapper/verify_vllm.py JOBID
+python3 wrapper/verify_vllm.py JOBID --wait 300 --timeout 180
+python3 wrapper/verify_vllm.py JOBID --namespace NAMESPACE --pod LITELLM_POD
+python3 wrapper/verify_vllm.py JOBID --litellm-url http://LITELLM_HOST:PORT --litellm-model lsf-qwen2.5-0.5b-cpu
+```
+
+프로젝트 경로는 스크립트 위치에서 자동 결정하며 다른 registry 경로는 --root로 지정한다. 기본 readiness 대기 120초, 추론 소켓 타임아웃 120초. discovery.py를 재사용하여 RUN, host, registry, health, model ID를 검증한 뒤 실제 non-streaming 및 streaming 추론을 검증한다. Mock은 추론을 건너뛴다. LiteLLM 검증은 이미 등록된 모델만 대상으로 하며 등록/삭제/재시작/bkill은 수행하지 않는다. Pod 옵션은 kubectl 접근 권한 및 Pod 내부 python3가 필요하다. 인증키는 필요 시 환경변수 LITELLM_API_KEY 또는 VLLM_API_KEY로 전달한다. 기존 discovery.py는 인증 없는 backend health/models를 전제로 한다. Profile 이름과 served-model-name은 일치해야 한다. 성공 exit 0, 실패 exit 1, 인자 오류 exit 2. 텍스트 chat 모델용 smoke test이며 embedding/reranker 및 성능 검증은 별도다. 실제 HPC 실행은 미검증이다.
+
+
 ## 2. 아키텍처
 
 현재:
