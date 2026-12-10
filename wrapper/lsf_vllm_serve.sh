@@ -25,7 +25,7 @@ if [[ "$mode" != mock ]]; then
   fi
 fi
 # Publish candidate only; controller must validate LSF RUN and HTTP health.
-printf '{"job_id":"%s","host":"%s","port":%s,"model_name":"%s","mode":"%s"}\n' "$LSB_JOBID" "$host" "$port" "$profile" "$mode" > "$record.tmp"
+printf '{"job_id":"%s","host":"%s","port":%s,"profile":"%s","model_name":null,"mode":"%s"}\n' "$LSB_JOBID" "$host" "$port" "$profile" "$mode" > "$record.tmp"
 mv "$record.tmp" "$record"
 export SINGULARITYENV_HF_HUB_OFFLINE=1
 export SINGULARITYENV_TRANSFORMERS_OFFLINE=1
