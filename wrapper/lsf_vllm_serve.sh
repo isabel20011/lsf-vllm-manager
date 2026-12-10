@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-root=$1 image=$2 mode=$3 profile=$4 profile_dir=$5
+root=$1 image=$2 mode=$3 profile=$4 profile_dir=$5 model_dir=$6
 model_conf="$profile_dir/$profile.yaml"
 [[ "$profile" =~ ^[A-Za-z0-9_.-]+$ ]] || exit 2
 [[ "${LSB_JOBID:-}" =~ ^[0-9]+$ ]] || { echo "LSF job required"; exit 2; }
@@ -18,7 +18,8 @@ args=()
 if [[ "$mode" == gpu ]]; then args+=(--nv); fi
 if [[ "$mode" != mock ]]; then
   [[ "$profile_dir" == /* && -r "$model_conf" ]] || { echo "Profile not readable: $model_conf"; exit 2; }
-  args+=(-B "$profile_dir:$profile_dir:ro")
+  [[ "$model_dir" == /* && -d "$model_dir" && -r "$model_dir" && -x "$model_dir" ]] || { echo "Model directory not accessible: $model_dir"; exit 2; }
+  args+=(-B "$profile_dir:$profile_dir:ro" -B "$model_dir:$model_dir:ro")
   if grep -Eq '^distributed[-_]executor[-_]backend:.*ray' "$model_conf"; then
     echo "Multi-node Ray is not supported in this PoC"; exit 2
   fi
