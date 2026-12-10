@@ -36,8 +36,22 @@ python3 wrapper/verify_vllm.py JOBID --namespace NAMESPACE --pod LITELLM_POD
 python3 wrapper/verify_vllm.py JOBID --litellm-url http://LITELLM_HOST:PORT --litellm-model lsf-qwen2.5-0.5b-cpu
 ```
 
-프로젝트 경로는 스크립트 위치에서 자동 결정하며 다른 registry 경로는 --root로 지정한다. 기본 readiness 대기 120초, 추론 소켓 타임아웃 120초. discovery.py를 재사용하여 RUN, host, registry, health, model ID를 검증한 뒤 실제 non-streaming 및 streaming 추론을 검증한다. Mock은 추론을 건너뛴다. LiteLLM 검증은 이미 등록된 모델만 대상으로 하며 등록/삭제/재시작/bkill은 수행하지 않는다. Pod 옵션은 kubectl 접근 권한 및 Pod 내부 python3가 필요하다. 인증키는 필요 시 환경변수 LITELLM_API_KEY 또는 VLLM_API_KEY로 전달한다. 기존 discovery.py는 인증 없는 backend health/models를 전제로 한다. Profile 이름과 served-model-name은 일치해야 한다. 성공 exit 0, 실패 exit 1, 인자 오류 exit 2. 텍스트 chat 모델용 smoke test이며 embedding/reranker 및 성능 검증은 별도다. 실제 HPC 실행은 미검증이다.
+프로젝트 경로는 스크립트 위치에서 자동 결정하며 다른 registry 경로는 --root로 지정한다. 기본 readiness 대기 120초, 추론 소켓 타임아웃 120초. discovery.py를 재사용하여 RUN, host, registry, health, model ID를 검증한 뒤 실제 non-streaming 및 streaming 추론을 검증한다. Mock은 추론을 건너뛴다. LiteLLM 검증은 이미 등록된 모델만 대상으로 하며 등록/삭제/재시작/bkill은 수행하지 않는다. Pod 옵션은 kubectl 접근 권한 및 Pod 내부 python3가 필요하다. 인증키는 필요 시 환경변수 LITELLM_API_KEY 또는 VLLM_API_KEY로 전달한다. Discovery도 VLLM_API_KEY를 사용한다. Profile 이름과 served-model-name은 달라도 된다. 성공 exit 0, 실패 exit 1, 인자 오류 exit 2. 텍스트 chat 모델용 smoke test이며 embedding/reranker 및 성능 검증은 별도다. 실제 HPC 실행은 미검증이다.
 
+
+### Profile / 실제 모델 ID 분리 (최신 동작)
+
+신규 registry는 profile과 model_name(null, 준비 전)을 분리한다. discover.py는 기존 registry의 model_name을 profile로 해석하는 하위 호환성을 유지하며, RUN/host/health 확인 후 /v1/models에서 실제 ID를 읽어 반환한다. 원본 registry 파일은 수정하지 않는다. model_ids는 전체 광고 ID 목록이다. 단일 ID는 자동 선택하고 복수 ID는 --model-id로 명시한다. Profile YAML을 수정하거나 기존 Job을 재시작할 필요가 없다. 단일 ID 자동 선택은 YAML의 기대 모델과 독립적으로 일치 여부를 검증하지는 않는다.
+
+```sh
+python3 wrapper/discover.py "$PWD" JOBID
+python3 wrapper/verify_vllm.py JOBID
+python3 wrapper/verify_vllm.py JOBID --model-id ACTUAL_MODEL_ID
+bjobs -l JOBID
+bacct -l JOBID
+```
+
+verify_vllm.py는 실제 model_name으로 추론하며 재시도 시 오류 내용을 출력한다. CPU 사용량은 bjobs -l의 CPU time/MEM 및 실행 호스트 pidstat/top으로 확인한다. HPC 실행 검증은 아직 필요하다.
 
 ## 2. 아키텍처
 
