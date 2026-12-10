@@ -10,6 +10,20 @@
 
 기존 Profile 경로 재사용 및 settings.csh 자동 로딩을 구현했다. 기존 HPC 설정 파일에 profile_dir을 한 번 추가하고 shared_root가 신규 코드 위치를 가리키는지 확인한다. 이전 PoC 결과는 변경 전 코드 기준이며 변경 후 HPC 재검증은 필요하다. 이전 poc/ 코드는 제거한다.
 
+### 최신 설정 및 실행 방법 (기존 설명보다 우선)
+
+기존 settings.csh에 model_dir, image_dir, cpu_image, gpu_image, mock_image를 추가한다. 기존 image 단일 변수는 더 이상 사용하지 않는다. 실제 사내 경로는 로컬에만 기록한다. 세 디렉터리는 고정 절대 경로이며 이미지 파일명만 버전 변경 시 수정한다. CPU/GPU 모델 디렉터리는 동일 경로로 읽기 전용 bind한다. 모델 YAML의 model 경로 및 심볼릭 링크 대상도 해당 bind 내부에서 접근 가능해야 한다.
+
+```sh
+csh wrapper/run_vllm.sh
+csh wrapper/run_vllm.sh cpu qwen2.5-0.5b-cpu
+csh wrapper/run_vllm.sh gpu gemma4-31b 1
+```
+
+인자 없이 실행하면 profile_dir 바로 아래의 .yaml 파일명을 정렬하여 확장자를 제거한 이름을 출력한다. 하위 디렉터리는 재귀 탐색하지 않는다. 출력 이름을 그대로 PROFILE 인자에 복사한다. 목록 조회는 LSF 환경 로딩이나 Job 제출을 하지 않는다. CPU/GPU 호환 여부는 목록에서 판별하지 않는다. GPU 개수 1은 예시다.
+
+이전 run_vllm.sh에 정규식 작은따옴표가 끊기고 코드가 중복된 결함을 확인하여 전체 파일을 다시 작성했다. HPC 실행 검증은 아직 필요하다. 설정 템플릿, 제출 스크립트, 실행 스크립트를 함께 교체해야 한다.
+
 ## 2. 아키텍처
 
 현재:
@@ -81,7 +95,11 @@ set singularity_env = "/path/to/singularity/env.csh"
 set lsf_env = "/path/to/lsf/conf/cshrc.lsf"
 set shared_root = "/path/to/shared/lsf-vllm-manager"
 set profile_dir = "/path/to/existing/vllm/profiles"
-set image = "/path/to/existing/vllm.sif"
+set model_dir = "/path/to/existing/models"
+set image_dir = "/path/to/existing/images"
+set cpu_image = "vllm-cpu.sif"
+set gpu_image = "vllm-gpu.sif"
+set mock_image = "$gpu_image"
 set queue = "normal"
 set slots = 4
 ```
@@ -112,7 +130,7 @@ mock/cpu 모드는 GPU를 요청하지 않는다. gpu 모드는 세 번째 인�
 
 ```csh
 mkdir -p "$shared_root/logs" "$shared_root/registry"
-bsub -q "$queue" -n "$slots" -R "span[hosts=1]" -W 00:30 -J "vllm_$profile" -o "$shared_root/logs/%J.out" -e "$shared_root/logs/%J.err" $gpu_args:q bash "$shared_root/wrapper/lsf_vllm_serve.sh" "$shared_root" "$image" "$mode" "$profile" "$profile_dir"
+bsub -q "$queue" -n "$slots" -R "span[hosts=1]" -W 00:30 -J "vllm_$profile" -o "$shared_root/logs/%J.out" -e "$shared_root/logs/%J.err" $gpu_args:q bash "$shared_root/wrapper/lsf_vllm_serve.sh" "$shared_root" "$image" "$mode" "$profile" "$profile_dir" "$model_dir"
 exit $status
 ```
 
@@ -184,7 +202,7 @@ bhosts -gpu
 bqueues -l normal
 ```
 
-settings.csh의 image는 GPU용 SIF를 지정한다. LSF는 -gpu "num=N:mode=exclusive_process"로 자원을 요청하고 실행 스크립트는 --nv를 사용한다. 실제 GPU 할당/격리 및 드라이버 호환성은 별도 검증한다. 기존 모델 가중치와 cache 경로가 컨테이너 내부에서 보이는지도 확인해야 한다.
+settings.csh의 gpu_image는 GPU용 SIF 파일명을 지정한다. LSF는 -gpu "num=N:mode=exclusive_process"로 자원을 요청하고 실행 스크립트는 --nv를 사용한다. 실제 GPU 할당/격리 및 드라이버 호환성은 별도 검증한다. 기존 모델 가중치와 cache 경로가 컨테이너 내부에서 보이는지도 확인해야 한다.
 
 #### CPU 모드: CPU 전용 이미지가 있는 경우에만
 
@@ -192,7 +210,7 @@ settings.csh의 image는 GPU용 SIF를 지정한다. LSF는 -gpu "num=N:mode=exc
 csh wrapper/run_vllm.sh cpu SMALL_CPU_PROFILE
 ```
 
-settings.csh의 image를 CPU용으로 빌드된 vLLM SIF로 변경하고 CPU 호환 YAML을 준비한다. 현재 image 변수는 모드 공통이며 자동 이미지 전환 기능은 없다. GPU SIF에서 --nv만 제거해도 CPU용 vLLM으로 바뀌지 않는다. 사용자 테스트에서 No CUDA runtime is found 및 vllm._C import 오류가 보고되었다. 전체 traceback은 미확인이다. 31B 대신 소형 모델을 권장하며 CPU 메모리 요청은 아직 구현하지 않았다. GPU/Mock 테스트로 돌아갈 때 image 설정을 확인한다.
+settings.csh의 cpu_image에 CPU용 SIF 파일명을 지정하고 CPU 호환 YAML을 준비한다. image_dir 아래 cpu_image/gpu_image/mock_image를 모드별로 자동 선택한다. GPU SIF에서 --nv만 제거해도 CPU용 vLLM으로 바뀌지 않는다. 사용자 테스트에서 No CUDA runtime is found 및 vllm._C import 오류가 보고되었다. 전체 traceback은 미확인이다. 31B 대신 소형 모델을 권장하며 CPU 메모리 요청은 아직 구현하지 않았다. GPU/Mock 테스트로 돌아갈 때 image 설정을 확인한다.
 
 #### 인자 오류 및 csh 문법 수정
 
@@ -245,7 +263,7 @@ csh -x wrapper/run_vllm.sh gpu gemma4-31b 1
 
 ```bash
 set -euo pipefail
-root=$1 image=$2 mode=$3 profile=$4 profile_dir=$5
+root=$1 image=$2 mode=$3 profile=$4 profile_dir=$5 model_dir=$6
 model_conf="$profile_dir/$profile.yaml"
 [[ "$profile" =~ ^[A-Za-z0-9_.-]+$ ]] || exit 2
 [[ "${LSB_JOBID:-}" =~ ^[0-9]+$ ]] || { echo "LSF job required"; exit 2; }
@@ -259,7 +277,7 @@ fi
 
 LSB_JOBID는 LSF가 제공한다. hostname -i의 첫 번째 값을 사용한다. 기본 Port는 9610 + Job ID % 10000이며 VLLM_PORT로 재정의 가능하다. 예시 Job ID 10501이면 10111이다. 충돌 시 종료하며 재탐색/원자적 예약은 아직 없다.
 
-GPU 모드에서만 --nv를 추가한다. CPU/GPU 모드에서는 args+=(-B "$profile_dir:$profile_dir:ro")로 기존 Profile 디렉터리를 읽기 전용 bind한다. Mock은 Profile 파일 및 bind가 필요하지 않다. mock 이외에는 기존 profile_dir/PROFILE.yaml 존재 및 읽기 권한를 확인하고 Ray 설정을 단순 문자열 검사로 제한한다.
+GPU 모드에서만 --nv를 추가한다. CPU/GPU 모드에서는 args+=(-B "$profile_dir:$profile_dir:ro" -B "$model_dir:$model_dir:ro")로 기존 Profile 디렉터리를 읽기 전용 bind한다. Mock은 Profile 파일 및 bind가 필요하지 않다. mock 이외에는 기존 profile_dir/PROFILE.yaml 존재 및 읽기 권한를 확인하고 Ray 설정을 단순 문자열 검사로 제한한다.
 
 ```bash
 record="$root/registry/$LSB_JOBID.json"
@@ -275,7 +293,7 @@ export SINGULARITYENV_TRANSFORMERS_OFFLINE=1
 exec singularity exec "${args[@]}" -B "$root:$root" -B /tmp:/tmp -B /run:/run "$image" bash "$root/wrapper/lsf_serve_model.sh" "$root" "$mode" "$profile" "$host" "$port" "$model_conf"
 ```
 
-NFS 프로젝트 경로 및 /tmp, /run을 bind하고 오프라인 환경변수를 전달한다. 기존 모델별 cache, 추가 bind 및 stable-version 이미지 선택은 아직 반영하지 않았다.
+NFS 프로젝트 경로 및 /tmp, /run을 bind하고 오프라인 환경변수를 전달한다. 모델 디렉터리 bind는 추가했다. 별도 cache 경로 및 stable-version 이미지 선택은 아직 반영하지 않았다.
 
 ### 4.4 [lsf_serve_model.sh](lsf_serve_model.sh) — 컨테이너 내부 실행
 
