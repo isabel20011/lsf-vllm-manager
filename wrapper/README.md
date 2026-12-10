@@ -129,6 +129,118 @@ exit $status
 
 기존 VS Code Wrapper의 -Is Interactive Job과 달리 Batch Job으로 제출한다. 별도 Application Profile은 사용하지 않는다.
 
+### 4.2.1 run_vllm.sh 상세 사용 가이드
+
+#### 최초 설정 (한 번만)
+
+프로젝트 최상위 디렉터리에서 settings.csh가 없을 때만 예제 파일을 복사한다. 기존 설정을 덮어쓰지 않는다.
+
+```sh
+cp wrapper/settings.example.csh wrapper/settings.csh
+vi wrapper/settings.csh
+```
+
+singularity_env와 lsf_env는 csh 문법의 환경 파일, shared_root는 실행 호스트에서도 접근 가능한 프로젝트 절대 경로, profile_dir은 기존 운영 YAML 디렉터리, image는 실행 모드에 맞는 SIF 절대 경로다. queue와 slots는 LSF 정책에 맞춘다. settings.csh는 실행할 때 자동으로 source하므로 별도 source/setenv가 필요 없다. 단, 자식 csh의 환경 설정은 호출한 터미널에 남지 않는다. bjobs 등이 현재 터미널에서 인식되지 않으면 해당 터미널에서 cshrc.lsf를 source한다.
+
+#### 명령어 형식 및 도움말
+
+```sh
+csh wrapper/run_vllm.sh --help
+csh wrapper/run_vllm.sh mock PROFILE
+csh wrapper/run_vllm.sh cpu PROFILE
+csh wrapper/run_vllm.sh gpu PROFILE GPU_COUNT
+```
+
+| 인자 | 설명 |
+|---|---|
+| MODE | mock, cpu, gpu 중 하나 |
+| PROFILE | YAML 파일명에서 .yaml을 제외한 이름. mock에서는 임의 테스트 이름 |
+| GPU_COUNT | gpu 모드에서 필수인 양의 정수. CPU/Mock에서는 입력하지 않음 |
+
+#### Mock 모드: 인프라 검증
+
+```sh
+csh wrapper/run_vllm.sh mock lsf-infra-poc
+```
+
+기존 GPU용 SIF의 Python으로 HTTP 서버를 실행한다. GPU 요청, --nv, YAML 및 모델 가중치가 필요 없다. /health와 /v1/models만 검증하며 실제 추론은 지원하지 않는다. 운영 LiteLLM 모델로 등록하지 않는다.
+
+#### GPU 모드: 실제 모델 실행
+
+예를 들어 기존 profile_dir에 gemma4-31b.yaml이 존재하는 경우:
+
+```sh
+csh wrapper/run_vllm.sh gpu gemma4-31b 1
+```
+
+1은 명령 형식 예시이며 Gemma4 31B가 GPU 한 장에서 실행 가능하다는 보장이 아니다. 실제 GPU 수는 YAML의 TP/PP/DP 설정, 모델 정밀도, KV Cache, GPU 메모리 및 LSF 정책에 맞춘다. Wrapper는 GPU 수를 YAML에서 자동 계산하거나 YAML의 병렬화 설정을 수정하지 않는다. 단일 호스트만 지원한다.
+
+제출 전에 기존 Profile을 확인한다 (실제 경로로 교체):
+
+```sh
+ls -l /path/to/existing/vllm/profiles/gemma4-31b.yaml
+grep -E '^(model|served-model-name|tensor-parallel-size|pipeline-parallel-size|data-parallel-size|dtype|max-model-len|gpu-memory-utilization|quantization):' /path/to/existing/vllm/profiles/gemma4-31b.yaml
+bhosts -gpu
+bqueues -l normal
+```
+
+settings.csh의 image는 GPU용 SIF를 지정한다. LSF는 -gpu "num=N:mode=exclusive_process"로 자원을 요청하고 실행 스크립트는 --nv를 사용한다. 실제 GPU 할당/격리 및 드라이버 호환성은 별도 검증한다. 기존 모델 가중치와 cache 경로가 컨테이너 내부에서 보이는지도 확인해야 한다.
+
+#### CPU 모드: CPU 전용 이미지가 있는 경우에만
+
+```sh
+csh wrapper/run_vllm.sh cpu SMALL_CPU_PROFILE
+```
+
+settings.csh의 image를 CPU용으로 빌드된 vLLM SIF로 변경하고 CPU 호환 YAML을 준비한다. 현재 image 변수는 모드 공통이며 자동 이미지 전환 기능은 없다. GPU SIF에서 --nv만 제거해도 CPU용 vLLM으로 바뀌지 않는다. 사용자 테스트에서 No CUDA runtime is found 및 vllm._C import 오류가 보고되었다. 전체 traceback은 미확인이다. 31B 대신 소형 모델을 권장하며 CPU 메모리 요청은 아직 구현하지 않았다. GPU/Mock 테스트로 돌아갈 때 image 설정을 확인한다.
+
+#### 인자 오류 및 csh 문법 수정
+
+```csh
+set gpu_count = "$argv[3]"
+set gpu_args = ( -gpu "num=${gpu_count}:mode=exclusive_process" )
+```
+
+기존 $argv[3]:mode는 csh가 :m을 변수 modifier로 해석해 Bad : modifier in $ 'm' 오류가 발생할 수 있었다. 중괄호로 변수 경계를 지정했다. GPU 수 누락, 양의 정수가 아닌 값, 잘못된 모드, CPU/Mock의 추가 인자는 오류 메시지와 종료 코드 2로 처리한다. --help/-h는 설정 파일 없이도 실행 가능하다.
+
+#### 제출 결과 확인 및 디버깅
+
+정상 제출 예: Job <10501> is submitted to queue <normal>. Job ID는 실제 출력값으로 바꾼다. 제출 성공은 모델 준비 완료가 아니다.
+
+```sh
+bjobs -a
+bjobs -l 10501
+bjobs -p 10501
+bpeek 10501
+tail -n 50 logs/10501.err
+cat registry/10501.json
+python3 wrapper/discover.py "$PWD" 10501
+```
+
+PEND는 자원/정책 대기, RUN은 Job 실행 중, EXIT는 비정상 종료 또는 강제 종료, DONE은 정상 종료다. 상시 서비스는 RUN 및 HTTP health 성공이 필요하다. Registry는 서비스 준비 전에 생성될 수 있다. 실제 HOST와 PORT로 /health 및 /v1/models를 호출하고 실제 모델은 추론 요청까지 검증한다. Discovery는 PROFILE과 API 모델 ID 일치를 요구한다.
+
+Job ID가 아예 발급되지 않으면 다음 명령으로 스크립트 흐름을 확인한다. 이 명령도 실제 Job을 제출하므로 기존 Job이 없는지 먼저 확인한다.
+
+```sh
+csh -x wrapper/run_vllm.sh gpu gemma4-31b 1
+```
+
+| 증상 | 확인 및 조치 |
+|---|---|
+| Missing settings | wrapper/settings.csh 생성 및 읽기 권한 확인 |
+| export: command not found | Bash 환경 파일 대신 csh용 env.csh 사용 |
+| GPU count is required | 세 번째 인자 GPU_COUNT 추가 |
+| Bad : modifier in $ 'm' | 최신 run_vllm.sh인지 확인 |
+| bsub 거부 또는 PEND | GPU 자원, Queue, 사용자 권한, LSF 정책 확인 |
+| Profile not readable | 실행 호스트의 profile_dir, 파일명, NFS 권한 확인 |
+| No CUDA runtime / vllm._C | 모드에 맞는 SIF, 드라이버 및 전체 traceback 확인 |
+| Model mismatch | YAML served-model-name 및 /v1/models 확인 |
+| RUN인데 HTTP 실패 | 모델 초기화 로그, IP/Port, 네트워크 확인 |
+
+종료는 bkill 10501로 수행하고 bjobs -a, HTTP 연결 실패, 프로세스 종료를 확인한다. Registry 자동 삭제는 아직 없다. 현재 -W 00:30으로 30분 실행 제한이 적용된다.
+
+이번 GPU 문법 수정은 GitHub에 반영했으나 실제 HPC 재실행 검증 전이다.
+
 ### 4.3 [lsf_vllm_serve.sh](lsf_vllm_serve.sh) — 실행 호스트 초기화
 
 ```bash
