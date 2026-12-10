@@ -17,6 +17,7 @@ def main():
     p.add_argument("--timeout", type=int, default=120, help="Inference timeout in seconds")
     p.add_argument("--litellm-url", help="LiteLLM base URL, with or without /v1")
     p.add_argument("--litellm-model", help="Registered LiteLLM model alias")
+    p.add_argument("--model-id", help="Select an advertised backend model ID")
     p.add_argument("--namespace")
     p.add_argument("--pod", help="Optional LiteLLM pod network check (requires kubectl)")
     a = p.parse_args()
@@ -76,14 +77,20 @@ def main():
         deadline = time.monotonic() + a.wait
         while True:
             try:
-                raw = cmd([sys.executable, str(root / "wrapper" / "discover.py"), str(root), a.job_id])
+                discovery_args = [sys.executable, str(root / "wrapper" / "discover.py"), str(root), a.job_id]
+                if a.model_id:
+                    discovery_args += ["--model-id", a.model_id]
+                raw = cmd(discovery_args)
                 # discover.py emits a mock warning on stderr.
                 data = json.loads(raw[raw.index("{"):raw.rindex("}")+1])
                 break
             except (subprocess.SubprocessError, ValueError) as exc:
                 if time.monotonic() >= deadline:
                     raise
-                print("[WAIT] Discovery not ready; retrying", flush=True)
+                detail = getattr(exc, "output", None) or str(exc)
+                if "Multiple model IDs advertised" in str(detail) or "Requested model ID not advertised" in str(detail):
+                    raise
+                print("[WAIT] Discovery not ready: {}".format(str(detail).strip()), flush=True)
                 time.sleep(min(5, max(0, deadline - time.monotonic())))
         print(json.dumps(data, indent=2), flush=True)
         print("[PASS] Registry, RUN, host, /health, /v1/models, discovery", flush=True)
