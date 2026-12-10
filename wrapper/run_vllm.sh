@@ -27,7 +27,7 @@ if ($#argv == 0) then
         echo "ERROR: Profile directory not found: $profile_dir"
         exit 2
     endif
-    find -L "$profile_dir" -maxdepth 1 -type f -name "*.yaml" -printf "%f\n" | sort | sed "s/[.]yaml$//"
+    find -L "$profile_dir" -maxdepth 1 -type f -name "*.yaml" -printf "%f\n" | sort | sed 's/[.]yaml$//'
     exit 0
 endif
 if ($#argv < 2) then
