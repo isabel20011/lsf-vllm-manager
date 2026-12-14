@@ -28,7 +28,7 @@ cat > backends.json <<'EOF'
 EOF
 
 kubectl create configmap router-dynamic-config \
-  --from-file=backends.json -n inference \
+  --from-file=backends.json -n test \
   --dry-run=client -o yaml | kubectl apply -f -
 ```
 
@@ -40,7 +40,7 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: router-dynamic-test
-  namespace: inference
+  namespace: test
 spec:
   restartPolicy: Never
   containers:
@@ -72,10 +72,10 @@ spec:
         name: router-dynamic-config
 EOF
 
-kubectl delete pod router-dynamic-test -n inference --ignore-not-found
+kubectl delete pod router-dynamic-test -n test --ignore-not-found
 kubectl apply -f router-dynamic-test.yaml
-kubectl get pod router-dynamic-test -n inference
-kubectl logs -f router-dynamic-test -n inference
+kubectl get pod router-dynamic-test -n test
+kubectl logs -f router-dynamic-test -n test
 ```
 
 사내 레지스트리 주소가 다르면 image를 변경한다. command를 지정하지 않아 이미지 ENTRYPOINT를 유지한다. ConfigMap은 subPath 없이 디렉터리로 마운트한다.
@@ -85,8 +85,8 @@ kubectl logs -f router-dynamic-test -n inference
 ## 4. 초기 API 확인
 
 ```bash
-kubectl exec -n inference router-dynamic-test -- cat /config/backends.json
-kubectl port-forward -n inference pod/router-dynamic-test 18001:8000
+kubectl exec -n test router-dynamic-test -- cat /config/backends.json
+kubectl port-forward -n test pod/router-dynamic-test 18001:8000
 ```
 
 별도 터미널:
@@ -94,7 +94,7 @@ kubectl port-forward -n inference pod/router-dynamic-test 18001:8000
 ```bash
 curl -i http://localhost:18001/health
 curl -i http://localhost:18001/v1/models
-kubectl get pod router-dynamic-test -n inference \
+kubectl get pod router-dynamic-test -n test \
   -o custom-columns='UID:.metadata.uid,START:.status.startTime,RESTART:.status.containerStatuses[0].restartCount'
 ```
 
@@ -114,14 +114,14 @@ cat > backends.json <<'EOF'
 EOF
 
 kubectl create configmap router-dynamic-config \
-  --from-file=backends.json -n inference \
+  --from-file=backends.json -n test \
   --dry-run=client -o yaml | kubectl apply -f -
 
-kubectl exec -n inference router-dynamic-test -- cat /config/backends.json
-kubectl logs -n inference router-dynamic-test --tail=50
+kubectl exec -n test router-dynamic-test -- cat /config/backends.json
+kubectl logs -n test router-dynamic-test --tail=50
 curl -i http://localhost:18001/health
 curl -i http://localhost:18001/v1/models
-kubectl get pod router-dynamic-test -n inference \
+kubectl get pod router-dynamic-test -n test \
   -o custom-columns='UID:.metadata.uid,START:.status.startTime,RESTART:.status.containerStatuses[0].restartCount'
 ```
 
@@ -161,9 +161,9 @@ curl http://LSF_HOST:PORT/v1/models
 
 ```bash
 kubectl create configmap router-dynamic-config \
-  --from-file=backends.json -n inference \
+  --from-file=backends.json -n test \
   --dry-run=client -o yaml | kubectl apply -f -
-kubectl exec -n inference router-dynamic-test -- cat /config/backends.json
+kubectl exec -n test router-dynamic-test -- cat /config/backends.json
 curl -i http://localhost:18001/v1/models
 curl -i http://localhost:18001/v1/chat/completions \
   -H 'Content-Type: application/json' \
@@ -177,8 +177,8 @@ curl -i http://localhost:18001/v1/chat/completions \
 port-forward는 Ctrl+C로 종료한다.
 
 ```bash
-kubectl delete pod router-dynamic-test -n inference --ignore-not-found
-kubectl delete configmap router-dynamic-config -n inference --ignore-not-found
+kubectl delete pod router-dynamic-test -n test --ignore-not-found
+kubectl delete configmap router-dynamic-config -n test --ignore-not-found
 ```
 
 LSF 테스트 Job 종료는 해당 테스트 Job ID를 확인한 후 별도로 bkill 한다.
