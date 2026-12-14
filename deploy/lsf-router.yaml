@@ -1,0 +1,76 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: lsf-vllm-router
+spec:
+  selector:
+    app: lsf-vllm-router
+  ports:
+    - port: 8000
+      targetPort: 8000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lsf-vllm-router
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: lsf-vllm-router
+  template:
+    metadata:
+      labels:
+        app: lsf-vllm-router
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: router
+          image: REPLACE_ROUTER_IMAGE
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              while [ ! -s /config/backends.json ]; do sleep 1; done
+              exec vllm-router --port 8000 --service-discovery static --routing-logic roundrobin --static-backends http://127.0.0.1:1 --static-models __lsf_unavailable__ --static-model-types chat --static-backend-health-checks --dynamic-config-json /config/backends.json
+          ports:
+            - containerPort: 8000
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+        - name: manager
+          image: REPLACE_MANAGER_IMAGE
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              source "$LSF_PROFILE"
+              exec python3 -u /app/watch.py
+          env:
+            - name: LSF_PROFILE
+              value: /REPLACE/lsf/conf/profile.lsf
+            - name: ALLOWED_CIDRS
+              value: REPLACE_EXECUTION_CIDRS
+          volumeMounts:
+            - name: config
+              mountPath: /config
+            - name: registry
+              mountPath: /registry
+              readOnly: true
+            - name: lsf
+              mountPath: /REPLACE/lsf
+              readOnly: true
+      volumes:
+        - name: config
+          emptyDir: {}
+        - name: registry
+          persistentVolumeClaim:
+            claimName: REPLACE_REGISTRY_PVC
+        - name: lsf
+          persistentVolumeClaim:
+            claimName: REPLACE_LSF_PVC
