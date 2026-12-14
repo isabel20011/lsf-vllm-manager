@@ -1,0 +1,87 @@
+"""Read-only LSF discovery MVP. No job submission or termination."""
+import concurrent.futures
+import ipaddress
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import time
+import urllib.request
+
+REG = Path(os.environ.get("REGISTRY_DIR", "/registry"))
+OUT = Path(os.environ.get("ROUTER_CONFIG", "/config/backends.json"))
+INTERVAL = int(os.environ.get("POLL_SECONDS", "5"))
+CIDRS = [ipaddress.ip_network(x.strip()) for x in os.environ["ALLOWED_CIDRS"].split(",")]
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+def probe(path):
+    d = json.loads(path.read_text())
+    job = path.stem
+    if not job.isdigit() or d["job_id"] != job or d["mode"] not in ("cpu", "gpu"):
+        return []
+    ip = ipaddress.IPv4Address(d["host"])
+    if not any(ip in n for n in CIDRS):
+        raise ValueError("Host outside allowed CIDRs")
+    port = int(d["port"])
+    if not 9610 <= port <= 19609:
+        raise ValueError("Port outside PoC range")
+    fields = subprocess.check_output(["bjobs", "-noheader", "-o", "stat exec_host", job],
+                                     text=True, stderr=subprocess.STDOUT, timeout=10).split()
+    if len(fields) != 2 or fields[0] != "RUN":
+        return []
+    host = fields[1].split("*")[-1]
+    if str(ip) not in socket.gethostbyname_ex(host)[2]:
+        raise ValueError("Execution host mismatch")
+    base = "http://{}:{}".format(ip, port)
+    with OPENER.open(base + "/health", timeout=3) as res:
+        if res.status != 200:
+            return []
+    with OPENER.open(base + "/v1/models", timeout=3) as res:
+        ids = [m["id"] for m in json.load(res)["data"]]
+    # Initial scope: single advertised chat model per job.
+    if len(ids) != 1 or not isinstance(ids[0], str) or not ids[0] or "," in ids[0]:
+        raise ValueError("Expected one chat model ID without commas")
+    return [(base, ids[0])]
+
+def safe_probe(path):
+    try:
+        return probe(path)
+    except Exception as exc:
+        print("EXCLUDED", path.name, str(exc), flush=True)
+        return []
+
+def publish(rows):
+    rows = sorted(set(rows))
+    # Empty snapshot uses a deliberately unreachable loopback sentinel.
+    # Never advertise a real stale backend when all jobs disappear.
+    if not rows:
+        rows = [("http://127.0.0.1:1", "__lsf_unavailable__")]
+    config = dict(service_discovery="static", routing_logic="roundrobin",
+                  static_backends=",".join(x[0] for x in rows),
+                  static_models=",".join(x[1] for x in rows),
+                  static_model_types=",".join("chat" for x in rows))
+    content = json.dumps(config, indent=2) + "\n"
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    if OUT.exists() and OUT.read_text() == content:
+        return
+    tmp = OUT.with_suffix(".tmp")
+    tmp.write_text(content)
+    tmp.replace(OUT)
+    print("PUBLISHED", content, flush=True)
+
+def main():
+    publish([])
+    while True:
+        try:
+            paths = list(REG.glob("*.json"))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                rows = [row for result in pool.map(safe_probe, paths) for row in result]
+            publish(rows)
+        except Exception as exc:
+            print("SCAN FAILED", str(exc), flush=True)
+            publish([])
+        time.sleep(INTERVAL)
+
+if __name__ == "__main__":
+    main()
