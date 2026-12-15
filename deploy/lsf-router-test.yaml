@@ -1,0 +1,99 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: lsf-vllm-router
+  namespace: test
+spec:
+  selector:
+    app: lsf-vllm-router
+  ports:
+    - port: 8000
+      targetPort: 8000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lsf-vllm-router
+  namespace: test
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: lsf-vllm-router
+  template:
+    metadata:
+      labels:
+        app: lsf-vllm-router
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/hostname: REPLACE_NODE
+      initContainers:
+        - name: init-config
+          image: REPLACE_PYTHON_IMAGE
+          command: ["python3", "-c"]
+          args:
+            - |
+              import json
+              from pathlib import Path
+              Path("/config/backends.json").write_text(json.dumps(dict(service_discovery="static", routing_logic="roundrobin", static_backends="http://127.0.0.1:1", static_models="__lsf_unavailable__", static_model_types="chat")))
+          volumeMounts:
+            - name: config
+              mountPath: /config
+      containers:
+        - name: router
+          image: lmcache/lmstack-router:0.1.9.dev9-g27bafbcf5.d20260107
+          args: ["--port", "8000", "--service-discovery", "static", "--static-backends", "http://127.0.0.1:1", "--static-models", "__lsf_unavailable__", "--routing-logic", "roundrobin", "--dynamic-config-json", "/config/backends.json"]
+          ports:
+            - containerPort: 8000
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+        - name: manager
+          image: REPLACE_PYTHON_IMAGE
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              source "$LSF_PROFILE" || exit 1
+              lsid || exit 1
+              exec python3 -u /app/watch.py
+          env:
+            - name: LSF_PROFILE
+              value: /REPLACE_LSF_ROOT/conf/profile.lsf
+            - name: ALLOWED_CIDRS
+              value: "REPLACE_EXECUTION_CIDRS"
+            - name: POLL_SECONDS
+              value: "5"
+          volumeMounts:
+            - name: code
+              mountPath: /app
+              readOnly: true
+            - name: config
+              mountPath: /config
+            - name: registry
+              mountPath: /registry
+              readOnly: true
+            - name: lsf
+              mountPath: /REPLACE_LSF_ROOT
+              readOnly: true
+      volumes:
+        - name: code
+          configMap:
+            name: lsf-manager-code
+        - name: config
+          emptyDir: {}
+        - name: registry
+          hostPath:
+            path: /REPLACE_REGISTRY_PATH
+            type: Directory
+        - name: lsf
+          hostPath:
+            path: /REPLACE_LSF_ROOT
+            type: Directory
