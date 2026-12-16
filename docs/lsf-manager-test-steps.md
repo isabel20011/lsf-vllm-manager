@@ -123,13 +123,195 @@ curl -i http://localhost:18002/v1/chat/completions \
 
 ## STEP 6. 자동 등록 및 제거
 
-LSF submission host에서 추가 테스트 Job을 제출한다. Manager 로그, JSON, Router API를 확인한다. 동일 모델의 두 backend가 등록되면 각 엔진 로그로 요청 분산을 검증한다. 테스트 Job ID만 확인하고 bkill JOBID 실행 후 해당 backend 제거를 확인한다. 모든 테스트 Job 종료 시 sentinel만 남는지, 신규 Job 제출 시 자동 등록되는지 확인한다.
+### 6.0 테스트 작업 개요
+
+STEP 5는 이미 실행 중인 모델의 Discovery 및 Router 추론 연결을 검증한다. STEP 6은 Router와 Manager를 재시작하지 않고 LSF Job의 변경을 자동 반영하는지 검증한다.
+
+| 테스트 | 검증 목적 | 구분 |
+|---|---|---|
+| TEST 1 | 신규 Job 자동 등록 | 필수 |
+| TEST 2 | 동일 모델의 다중 Backend 요청 분산 | 권장 |
+| TEST 3 | 종료된 Job 자동 제거 및 남은 Backend 추론 | 필수 |
+| TEST 4 | 모든 Backend 종료 시 sentinel 전환 | 필수 |
+| TEST 5 | 신규 Job 제출 후 서비스 복구 | 필수 |
+
+시나리오: Job A 실행 중 → Job B 추가 → A/B 요청 분산 → A 종료 → B 종료 → Job C 제출 및 추론 복구.
+
+CPU 자원이 부족하면 다중 Backend 검증은 추후 진행하고 단일 Job의 제거 및 재등록부터 검증할 수 있다. 이 경우 다중 Backend 및 잔여 Backend 서비스 유지 검증은 미완료로 기록한다.
+
+### 6.1 사전 준비
+
+STEP 5 성공 상태에서 시작한다. 모든 Kubernetes 명령은 test namespace에서 실행한다. 테스트 전용 Job만 종료하며 운영 Job은 변경하지 않는다.
+
+K3s 관리 서버에서 Pod UID와 컨테이너 Restart Count를 기록한다.
 
 ```bash
-kubectl get pod -n test -l app=lsf-vllm-router -o custom-columns='UID:.metadata.uid,RESTART:.status.containerStatuses[*].restartCount'
-kubectl logs -n test deploy/lsf-vllm-router -c manager --tail=50
-kubectl exec -n test deploy/lsf-vllm-router -c manager -- cat /config/backends.json
+kubectl get pod -n test -l app=lsf-vllm-router -o custom-columns='NAME:.metadata.name,UID:.metadata.uid,RESTART:.status.containerStatuses[*].restartCount'
 ```
+
+별도 터미널에서 Manager 로그와 port-forward를 유지한다. 기존 port-forward가 있으면 재사용한다.
+
+```bash
+kubectl logs -f -n test deploy/lsf-vllm-router -c manager
+```
+
+```bash
+kubectl port-forward -n test svc/lsf-vllm-router 18002:8000
+```
+
+LSF submission host에서 bjobs로 기존 테스트 Job A의 ID를 기록한다. wrapper의 -W 00:30 제한 때문에 테스트 도중 시간 초과가 발생할 수 있다. 각 테스트에서 RUN 상태를 재확인한다.
+
+Registry는 settings.csh의 shared_root/registry에 생성된다. 프로젝트 전체를 /registry에 마운트한 환경에서는 manager-local.yaml과 router-local.yaml의 Manager env에 REGISTRY_DIR=/registry/registry를 지정해야 한다. Registry 디렉토리만 마운트한 경우 기본값 /registry를 사용한다.
+
+이후 PROFILE_NAME, JOB_A_ID, JOB_B_ID는 실제 값으로 치환한다. 추론 예시의 qwen2.5-0.5b-cpu 역시 실제 served model ID로 변경한다.
+
+### 6.2 TEST 1 — 신규 Backend 자동 등록 (필수)
+
+LSF submission host에서 동일 프로파일의 Job B를 추가 제출한다.
+
+```bash
+csh wrapper/run_vllm.sh cpu PROFILE_NAME
+bjobs
+```
+
+A와 B가 RUN 상태인지 확인하고 shared_root/registry에서 두 Job ID의 JSON을 확인한다. K3s 관리 서버에서:
+
+```bash
+kubectl exec -n test deploy/lsf-vllm-router -c manager -- cat /config/backends.json
+kubectl exec -n test deploy/lsf-vllm-router -c router -- cat /config/backends.json
+curl -i http://localhost:18002/v1/models
+```
+
+예상 JSON (주소는 예시):
+
+```json
+{
+  "service_discovery": "static",
+  "routing_logic": "roundrobin",
+  "static_backends": "http://192.0.2.10:11955,http://192.0.2.20:11956",
+  "static_models": "qwen2.5-0.5b-cpu,qwen2.5-0.5b-cpu",
+  "static_model_types": "chat,chat"
+}
+```
+
+Manager polling은 기본 5초이나 모델 로딩, LSF 조회, Router reload 시간이 추가된다. /v1/models에서 동일 모델 ID가 하나만 보이더라도 Backend 개수가 하나라는 의미는 아니다.
+
+성공 기준: 두 주소가 자동 등록되고 Router 추론이 정상이며 Pod 재시작이 없다.
+
+### 6.3 TEST 2 — Load Balancing (권장)
+
+두 Job이 동일 모델을 제공하는 상태에서 Bash 터미널로 순차 요청 6회를 전송한다.
+
+```bash
+for i in $(seq 1 6); do
+  echo "Request $i"
+  curl -sS -w '\nHTTP %{http_code}\n' http://localhost:18002/v1/chat/completions -H 'Content-Type: application/json' -d "{\"model\":\"qwen2.5-0.5b-cpu\",\"messages\":[{\"role\":\"user\",\"content\":\"Test request $i\"}],\"max_tokens\":16}"
+done
+```
+
+LSF submission host에서 각 Job의 로그를 별도 터미널로 확인한다 (shared_root 기준).
+
+```bash
+tail -f logs/JOB_A_ID.out
+tail -f logs/JOB_B_ID.out
+```
+
+필요시 .err 파일 또는 Router 요청 로그도 확인한다. POST /v1/chat/completions 요청이 양쪽 엔진에 전달되는지 확인한다. 기존 로그 및 health probe와 혼동하지 않도록 테스트 시간대의 요청을 비교한다.
+
+성공 기준: 모든 테스트 요청이 HTTP 200이며 두 엔진 모두 실제 요청을 처리한다. 정확한 최초 배정 순서는 보장하지 않는다.
+
+### 6.4 TEST 3 — 종료된 Backend 자동 제거 (필수)
+
+테스트 Job ID를 확인한 뒤 A만 종료한다.
+
+```bash
+bjobs
+bkill JOB_A_ID
+bjobs
+```
+
+B가 RUN 상태인지 확인한다. K3s 관리 서버에서:
+
+```bash
+kubectl exec -n test deploy/lsf-vllm-router -c manager -- cat /config/backends.json
+curl -i http://localhost:18002/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"qwen2.5-0.5b-cpu","messages":[{"role":"user","content":"What is 1+1?"}],"max_tokens":32}'
+```
+
+성공 기준: A의 주소만 제거되고 B의 주소가 유지되며, Router reload 이후 추론 HTTP 200 및 실제 응답을 확인한다. Registry 파일 자체는 삭제되지 않아도 정상이다. 제거 반영 전 일시적인 요청 실패가 가능하므로 무중단 보장을 의미하지 않는다.
+
+### 6.5 TEST 4 — 모든 Backend 종료 (필수)
+
+다른 유효한 테스트 Backend가 없는 상태에서 남은 B를 종료한다.
+
+```bash
+bkill JOB_B_ID
+bjobs
+```
+
+K3s 관리 서버에서:
+
+```bash
+kubectl exec -n test deploy/lsf-vllm-router -c manager -- cat /config/backends.json
+kubectl get pod -n test -l app=lsf-vllm-router
+curl -i http://localhost:18002/health
+curl -i http://localhost:18002/v1/models
+curl -i http://localhost:18002/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"qwen2.5-0.5b-cpu","messages":[{"role":"user","content":"What is 1+1?"}],"max_tokens":32}'
+```
+
+예상 JSON:
+
+```json
+{
+  "service_discovery": "static",
+  "routing_logic": "roundrobin",
+  "static_backends": "http://127.0.0.1:1",
+  "static_models": "__lsf_unavailable__",
+  "static_model_types": "chat"
+}
+```
+
+성공 기준: sentinel 전환, 기존 실제 모델 목록 제거, 기존 모델 추론 실패, Router 및 Manager 2/2 Running 유지. /health HTTP 200은 Router 자체의 상태이며 실제 모델 가용성을 의미하지 않는다.
+
+### 6.6 TEST 5 — 신규 Job 제출 후 서비스 복구 (필수)
+
+LSF submission host에서 신규 Job C를 제출한다.
+
+```bash
+csh wrapper/run_vllm.sh cpu PROFILE_NAME
+bjobs
+```
+
+K3s 관리 서버에서:
+
+```bash
+kubectl exec -n test deploy/lsf-vllm-router -c manager -- cat /config/backends.json
+curl -i http://localhost:18002/v1/models
+curl -i http://localhost:18002/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"qwen2.5-0.5b-cpu","messages":[{"role":"user","content":"What is 1+1?"}],"max_tokens":32}'
+kubectl get pod -n test -l app=lsf-vllm-router -o custom-columns='NAME:.metadata.name,UID:.metadata.uid,RESTART:.status.containerStatuses[*].restartCount'
+```
+
+성공 기준: C의 실제 주소 및 모델 ID가 자동 등록되고 추론 HTTP 200 및 실제 응답을 확인한다. 사전 기록과 Pod UID 및 Restart Count가 동일해야 한다.
+
+### 6.7 최종 검증 체크리스트
+
+- [ ] 사전 Pod UID 및 Restart Count 기록
+- [ ] 신규 Job 자동 등록
+- [ ] 두 Backend 주소 반영
+- [ ] 동일 모델 요청 분산 (권장)
+- [ ] 종료된 Job 자동 제거
+- [ ] 남은 Backend 추론 정상
+- [ ] 전체 Backend 종료 후 sentinel 전환
+- [ ] Router 및 Manager 정상 유지
+- [ ] 신규 Job 자동 등록 및 추론 복구
+- [ ] Pod UID 및 Restart Count 변경 없음
+
+각 단계의 Job ID, PUBLISHED/EXCLUDED 로그, JSON 변경, HTTP 상태 및 반영 소요 시간을 기록한다. 실패 시 Manager JSON → Router JSON → Router API 순서로 확인한다. Manager JSON만 정상이고 Router API가 갱신되지 않으면 dynamic config reload를 확인한다.
+
+### 6.8 검증 범위 및 후속 작업
+
+STEP 6은 동적 Discovery, Backend 자동 등록/제거, 고정 Router Endpoint 및 (TEST 2 수행 시) 요청 분산을 검증한다. Self-healing은 별도 기능이다. 현재 Manager는 종료된 Job을 제거하지만 스스로 bsub를 실행하여 재배포하지 않는다. TEST 5는 수동 Job 제출 후 자동 서비스 복구 검증이다.
+
+후속 작업: 기존 LiteLLM 연동 및 자동 모델 등록, 장애 Job 자동 재실행, Manager/Router HA, GPU 모델 Serving 검증. 이 절차는 CPU PoC 기준이며 실제 결과는 현장에서 확인해야 한다.
 
 ## STEP 7. 결과 공유 및 정리
 
