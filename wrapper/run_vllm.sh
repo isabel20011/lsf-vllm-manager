@@ -1,8 +1,8 @@
 #!/bin/csh -f
-# Usage: csh run_vllm.sh mock|cpu|gpu PROFILE [GPU_COUNT]
+# Usage: csh run_vllm.sh mock|cpu|gpu PROFILE [GPU_COUNT] [--submit-only]
 if ($#argv == 1) then
     if ("$argv[1]" == "--help" || "$argv[1]" == "-h") then
-        echo "Usage: csh run_vllm.sh mock|cpu|gpu PROFILE [GPU_COUNT]"
+        echo "Usage: csh run_vllm.sh mock|cpu|gpu PROFILE [GPU_COUNT] [--submit-only]"
         echo "Run without arguments or with cpu, gpu, or mock to list available profiles."
         exit 0
     endif
@@ -26,7 +26,7 @@ if ($#argv == 1) then
     if ("$argv[1]" == "cpu" || "$argv[1]" == "gpu" || "$argv[1]" == "mock") set list_profiles = 1
 endif
 if ($list_profiles == 1) then
-    echo "Usage: csh run_vllm.sh mock|cpu|gpu PROFILE [GPU_COUNT]"
+    echo "Usage: csh run_vllm.sh mock|cpu|gpu PROFILE [GPU_COUNT] [--submit-only]"
     echo "Available profiles (copy a name without .yaml):"
     if (! -d "$profile_dir") then
         echo "ERROR: Profile directory not found: $profile_dir"
@@ -36,9 +36,17 @@ if ($list_profiles == 1) then
     exit 0
 endif
 if ($#argv < 2) then
-    echo "ERROR: Usage: csh run_vllm.sh mock|cpu|gpu PROFILE [GPU_COUNT]"
+    echo "ERROR: Usage: csh run_vllm.sh mock|cpu|gpu PROFILE [GPU_COUNT] [--submit-only]"
     exit 2
 endif
+set submit_only = 0
+if ("$argv[$#argv]" == "--submit-only") then
+    set submit_only = 1
+    set last = $#argv
+    @ last --
+    set argv = ( $argv[1-$last]:q )
+endif
+if ($#argv < 2) exit 2
 set mode = "$argv[1]"
 set profile = "$argv[2]"
 set gpu_args = ()
@@ -103,6 +111,8 @@ if ($#jobid != 1) then
     echo "WARNING: Submission succeeded but Job ID could not be parsed. Check bjobs; do not resubmit blindly."
     exit 1
 endif
+echo "SUBMITTED_JOB_ID=$jobid"
+if ($submit_only == 1) exit 0
 set log_dir = `readlink -f "$shared_root/logs"`
 echo "Job ID: $jobid"
 echo "cat '$log_dir/$jobid.log'"
