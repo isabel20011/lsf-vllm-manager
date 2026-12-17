@@ -3,7 +3,7 @@
 if ($#argv == 1) then
     if ("$argv[1]" == "--help" || "$argv[1]" == "-h") then
         echo "Usage: csh run_vllm.sh mock|cpu|gpu PROFILE [GPU_COUNT]"
-        echo "Run without arguments to list available profiles."
+        echo "Run without arguments or with cpu, gpu, or mock to list available profiles."
         exit 0
     endif
 endif
@@ -20,7 +20,12 @@ if (! $?profile_dir) then
     echo "ERROR: Set profile_dir in settings.csh"
     exit 2
 endif
-if ($#argv == 0) then
+set list_profiles = 0
+if ($#argv == 0) set list_profiles = 1
+if ($#argv == 1) then
+    if ("$argv[1]" == "cpu" || "$argv[1]" == "gpu" || "$argv[1]" == "mock") set list_profiles = 1
+endif
+if ($list_profiles == 1) then
     echo "Usage: csh run_vllm.sh mock|cpu|gpu PROFILE [GPU_COUNT]"
     echo "Available profiles (copy a name without .yaml):"
     if (! -d "$profile_dir") then
@@ -83,5 +88,56 @@ source "$lsf_env"
 if ($status != 0) exit 2
 mkdir -p "$shared_root/logs" "$shared_root/registry"
 if ($status != 0) exit 2
-bsub -q "$queue" -n "$slots" -R "span[hosts=1]" -W 00:30 -J "vllm_$profile" -o "$shared_root/logs/%J.out" -e "$shared_root/logs/%J.err" $gpu_args:q bash "$shared_root/wrapper/lsf_vllm_serve.sh" "$shared_root" "$image" "$mode" "$profile" "$profile_dir" "$model_dir"
-exit $status
+# Capture submission output and preserve the bsub exit status.
+# Use a private temporary file; do not infer the ID from bjobs.
+set submit_file = `mktemp`
+if ($status != 0) exit 2
+setenv LC_ALL C
+bsub -q "$queue" -n "$slots" -R "span[hosts=1]" -W 00:30 -J "vllm_$profile" -o "$shared_root/logs/%J.log" -e "$shared_root/logs/%J.error" $gpu_args:q bash "$shared_root/wrapper/lsf_vllm_serve.sh" "$shared_root" "$image" "$mode" "$profile" "$profile_dir" "$model_dir" >& "$submit_file"
+set submit_status = $status
+cat "$submit_file"
+set jobid = `sed -n 's/^Job <\([0-9][0-9]*\)> is submitted.*/\1/p' "$submit_file"`
+rm -f "$submit_file"
+if ($submit_status != 0) exit $submit_status
+if ($#jobid != 1) then
+    echo "WARNING: Submission succeeded but Job ID could not be parsed. Check bjobs; do not resubmit blindly."
+    exit 1
+endif
+set log_dir = `readlink -f "$shared_root/logs"`
+echo "Job ID: $jobid"
+echo "cat '$log_dir/$jobid.log'"
+echo "cat '$log_dir/$jobid.error'"
+echo "bjobs -l $jobid"
+echo "bpeek -f $jobid"
+echo "Waiting for RUN (Ctrl+C stops local monitoring, not the LSF job)."
+onintr stop_monitor
+set misses = 0
+while (1)
+    set job_state = `bjobs -noheader -o stat "$jobid" | awk 'NF == 1 {print $1}'`
+    if ($#job_state == 1) then
+        set misses = 0
+        echo "Job $jobid status: $job_state"
+        if ("$job_state" == "RUN") then
+            bpeek -f "$jobid"
+            set peek_status = $status
+            echo "Live monitoring ended. Check bjobs -l $jobid and the log files above."
+            exit $peek_status
+        endif
+        if ("$job_state" == "DONE" || "$job_state" == "EXIT" || "$job_state" == "ZOMBI") then
+            bjobs -l "$jobid"
+            if (-r "$log_dir/$jobid.error") cat "$log_dir/$jobid.error"
+            if ("$job_state" == "DONE") exit 0
+            exit 1
+        endif
+    else
+        @ misses ++
+        if ($misses >= 6) then
+            echo "Unable to query job status. Check bjobs -l $jobid or bhist -l $jobid."
+            exit 1
+        endif
+    endif
+    sleep 5
+end
+stop_monitor:
+echo "Monitoring stopped. Job was not cancelled. Resume: bpeek -f $jobid"
+exit 130
