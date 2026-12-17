@@ -1,0 +1,13 @@
+{
+  "services": [
+    {
+      "name": "qwen-cpu-test",
+      "profile": "qwen2.5-0.5b-cpu",
+      "mode": "cpu",
+      "replicas": 1,
+      "enabled": false,
+      "max_submissions": 5,
+      "retry_seconds": 30
+    }
+  ]
+}
