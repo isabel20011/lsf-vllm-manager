@@ -72,7 +72,7 @@ python3 -c "import urllib.request; print(urllib.request.urlopen('http://HOST:POR
 python3 -c "import urllib.request; print(urllib.request.urlopen('http://HOST:PORT/v1/models',timeout=5).read().decode())"
 ```
 
-Job이 없다면 LSF submission host에서 기존 wrapper로 CPU 모델을 실행한다.
+Job이 없다면 LSF submission host에서 기존 wrapper로 CPU 모델을 실행한다. Wrapper가 실시간 로그를 표시하는 동안 bjobs는 별도 터미널에서 실행한다.
 
 ```bash
 csh wrapper/run_vllm.sh cpu PROFILE_NAME
@@ -159,7 +159,9 @@ kubectl logs -f -n test deploy/lsf-vllm-router -c manager
 kubectl port-forward -n test svc/lsf-vllm-router 18002:8000
 ```
 
-LSF submission host에서 bjobs로 기존 테스트 Job A의 ID를 기록한다. wrapper의 -W 00:30 제한 때문에 테스트 도중 시간 초과가 발생할 수 있다. 각 테스트에서 RUN 상태를 재확인한다.
+LSF submission host에서 bjobs로 기존 테스트 Job A의 ID를 기록한다. 최신 wrapper는 -W 00:30을 전달하지 않는다. Queue/Application의 RUNLIMIT은 여전히 적용될 수 있으므로 bjobs -l JOBID 및 bqueues -l QUEUE로 확인한다. 각 테스트에서 RUN 상태를 재확인한다.
+
+Wrapper는 제출 후 자동으로 bpeek -f를 실행하고 반환 시 5초 후 Job 상태를 다시 확인한다. RUN이면 재연결하며 Ctrl+C는 로컬 모니터링만 중단한다. 다음 명령은 별도 터미널에서 실행하거나 모니터링 종료 후 실행한다. 재연결 시 이전 로그가 반복될 수 있다.
 
 Registry는 settings.csh의 shared_root/registry에 생성된다. 프로젝트 전체를 /registry에 마운트한 환경에서는 manager-local.yaml과 router-local.yaml의 Manager env에 REGISTRY_DIR=/registry/registry를 지정해야 한다. Registry 디렉토리만 마운트한 경우 기본값 /registry를 사용한다.
 
@@ -212,11 +214,11 @@ done
 LSF submission host에서 각 Job의 로그를 별도 터미널로 확인한다 (shared_root 기준).
 
 ```bash
-tail -f logs/JOB_A_ID.out
-tail -f logs/JOB_B_ID.out
+tail -f logs/JOB_A_ID.log
+tail -f logs/JOB_B_ID.log
 ```
 
-필요시 .err 파일 또는 Router 요청 로그도 확인한다. POST /v1/chat/completions 요청이 양쪽 엔진에 전달되는지 확인한다. 기존 로그 및 health probe와 혼동하지 않도록 테스트 시간대의 요청을 비교한다.
+필요시 .error 파일 (이전 Job은 .out/.err) 또는 Router 요청 로그도 확인한다. POST /v1/chat/completions 요청이 양쪽 엔진에 전달되는지 확인한다. 기존 로그 및 health probe와 혼동하지 않도록 테스트 시간대의 요청을 비교한다.
 
 성공 기준: 모든 테스트 요청이 HTTP 200이며 두 엔진 모두 실제 요청을 처리한다. 정확한 최초 배정 순서는 보장하지 않는다.
 
