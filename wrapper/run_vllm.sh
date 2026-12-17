@@ -93,7 +93,7 @@ if ($status != 0) exit 2
 set submit_file = `mktemp`
 if ($status != 0) exit 2
 setenv LC_ALL C
-bsub -q "$queue" -n "$slots" -R "span[hosts=1]" -W 00:30 -J "vllm_$profile" -o "$shared_root/logs/%J.log" -e "$shared_root/logs/%J.error" $gpu_args:q bash "$shared_root/wrapper/lsf_vllm_serve.sh" "$shared_root" "$image" "$mode" "$profile" "$profile_dir" "$model_dir" >& "$submit_file"
+bsub -q "$queue" -n "$slots" -R "span[hosts=1]" -J "vllm_$profile" -o "$shared_root/logs/%J.log" -e "$shared_root/logs/%J.error" $gpu_args:q bash "$shared_root/wrapper/lsf_vllm_serve.sh" "$shared_root" "$image" "$mode" "$profile" "$profile_dir" "$model_dir" >& "$submit_file"
 set submit_status = $status
 cat "$submit_file"
 set jobid = `sed -n 's/^Job <\([0-9][0-9]*\)> is submitted.*/\1/p' "$submit_file"`
@@ -120,19 +120,27 @@ while (1)
         if ("$job_state" == "RUN") then
             bpeek -f "$jobid"
             set peek_status = $status
-            echo "Live monitoring ended. Check bjobs -l $jobid and the log files above."
-            exit $peek_status
+            echo "bpeek returned ($peek_status). Rechecking job state in 5 seconds."
+            # RUN may precede availability of the remote spool. Reconnect
+            # even after a clean bpeek exit while the job remains active.
         endif
         if ("$job_state" == "DONE" || "$job_state" == "EXIT" || "$job_state" == "ZOMBI") then
             bjobs -l "$jobid"
-            if (-r "$log_dir/$jobid.error") cat "$log_dir/$jobid.error"
+            echo "Final stdout (last 100 lines, if available):"
+            if (-r "$log_dir/$jobid.log") tail -n 100 "$log_dir/$jobid.log"
+            echo "Final stderr (last 100 lines, if available):"
+            if (-r "$log_dir/$jobid.error") tail -n 100 "$log_dir/$jobid.error"
+            echo "If files are not yet staged, use the printed cat commands later."
             if ("$job_state" == "DONE") exit 0
             exit 1
         endif
     else
         @ misses ++
         if ($misses >= 6) then
-            echo "Unable to query job status. Check bjobs -l $jobid or bhist -l $jobid."
+            echo "Unable to query job status. Checking job history before stopping monitoring."
+            bhist -l "$jobid"
+            if (-r "$log_dir/$jobid.log") tail -n 100 "$log_dir/$jobid.log"
+            if (-r "$log_dir/$jobid.error") tail -n 100 "$log_dir/$jobid.error"
             exit 1
         endif
     endif
