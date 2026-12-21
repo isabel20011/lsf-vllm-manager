@@ -2,6 +2,7 @@
 import concurrent.futures
 import ipaddress
 import json
+import logging
 import os
 from pathlib import Path
 import socket
@@ -48,7 +49,7 @@ def safe_probe(path):
     try:
         return probe(path)
     except Exception as exc:
-        print("EXCLUDED", path.name, str(exc), flush=True)
+        logging.warning("EXCLUDED job=%s error=%s", path.name, exc)
         return []
 
 def publish(rows):
@@ -68,9 +69,10 @@ def publish(rows):
     tmp = OUT.with_suffix(".tmp")
     tmp.write_text(content)
     tmp.replace(OUT)
-    print("PUBLISHED", content, flush=True)
+    logging.info("PUBLISHED %s", json.dumps(config))
 
 def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%dT%H:%M:%S%z")
     publish([])
     while True:
         try:
@@ -79,7 +81,7 @@ def main():
                 rows = [row for result in pool.map(safe_probe, paths) for row in result]
             publish(rows)
         except Exception as exc:
-            print("SCAN FAILED", str(exc), flush=True)
+            logging.exception("SCAN FAILED")
             publish([])
         time.sleep(INTERVAL)
 
