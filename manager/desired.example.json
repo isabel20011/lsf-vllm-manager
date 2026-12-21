@@ -7,7 +7,9 @@
       "replicas": 1,
       "enabled": false,
       "max_submissions": 5,
-      "retry_seconds": 30
+      "retry_seconds": 30,
+      "submission_window_seconds": 3600,
+      "missing_confirmations": 3
     }
   ]
 }
