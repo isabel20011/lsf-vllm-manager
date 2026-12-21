@@ -1,0 +1,8 @@
+# Copy to cpu-qwen2.5-0.5b-cpu.csh after reviewing site policy.
+# Trusted csh configuration, not vLLM YAML.
+set queue = "normal"
+set slots = 1
+set select_memory_mb = 8192
+set rusage_memory_mb = 8192
+# One slot avoids ambiguity in per-slot versus per-job reservation.
+# 8192 MB is a PoC example, not a measured model requirement.
