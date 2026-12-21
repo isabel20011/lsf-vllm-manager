@@ -38,13 +38,13 @@ spec:
             - |
               import json
               from pathlib import Path
-              Path("/config/backends.json").write_text(json.dumps(dict(service_discovery="static", routing_logic="roundrobin", static_backends="http://127.0.0.1:1", static_models="__lsf_unavailable__", static_model_types="chat")))
+              Path("/config/backends.json").write_text(json.dumps(dict(service_discovery="static", routing_logic="roundrobin", static_backends="http://127.0.0.1:1", static_models="__lsf_unavailable__", static_model_types="chat", static_backend_health_checks=False)))
           volumeMounts:
             - name: config
               mountPath: /config
       containers:
         - name: router
-          image: lmcache/lmstack-router:0.1.9.dev9-g27bafbcf5.d20260107
+          image: lmcache/lmstack-router:0.1.9.dev9-g37bafbcf5.d20260107
           args: ["--port", "8000", "--service-discovery", "static", "--static-backends", "http://127.0.0.1:1", "--static-models", "__lsf_unavailable__", "--routing-logic", "roundrobin", "--dynamic-config-json", "/config/backends.json"]
           ports:
             - containerPort: 8000
@@ -69,6 +69,8 @@ spec:
               value: /REPLACE_LSF_ROOT/conf/profile.lsf
             - name: ALLOWED_CIDRS
               value: "REPLACE_EXECUTION_CIDRS"
+            - name: ROUTER_NATIVE_HEALTH
+              value: "true"
             - name: POLL_SECONDS
               value: "5"
           volumeMounts:
