@@ -1,0 +1,68 @@
+# Isolated synthetic test; no LSF jobs, no external Service.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: router-native-health-test
+  namespace: test
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  containers:
+    - name: router
+      image: lmcache/lmstack-router:0.1.9.dev9-g37bafbcf5.d20260107
+      args: ["--port", "8000", "--service-discovery", "static", "--static-backends", "http://127.0.0.1:18081,http://127.0.0.1:18082", "--static-models", "health-test,health-test", "--static-model-types", "chat,chat", "--static-backend-health-checks", "--routing-logic", "roundrobin", "--dynamic-config-json", "/config/backends.json"]
+      volumeMounts:
+        - name: config
+          mountPath: /config
+          readOnly: true
+    - name: mock
+      image: REPLACE_PYTHON_IMAGE
+      command: ["python3", "-u", "-c"]
+      args:
+        - |
+          import json, threading, time
+          from pathlib import Path
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          class Handler(BaseHTTPRequestHandler):
+              def reply(self, code, obj):
+                  data = json.dumps(obj).encode()
+                  self.send_response(code)
+                  self.send_header("Content-Type", "application/json")
+                  self.send_header("Content-Length", str(len(data)))
+                  self.end_headers()
+                  self.wfile.write(data)
+              def do_GET(self):
+                  if self.path == "/v1/models":
+                      self.reply(200, {"data":[{"id":"health-test","object":"model"}]})
+                  else:
+                      self.reply(200, {})
+              def do_POST(self):
+                  self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                  port = self.server.server_port
+                  if Path("/config/fail-" + str(port)).exists():
+                      self.reply(503, {"error":"synthetic failure"})
+                  else:
+                      self.reply(200, {"id":str(port),"object":"chat.completion","model":"health-test","choices":[{"index":0,"message":{"role":"assistant","content":str(port)},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}})
+          for port in (18081,18082):
+              server = ThreadingHTTPServer(("127.0.0.1",port), Handler)
+              threading.Thread(target=server.serve_forever, daemon=True).start()
+          while True:
+              time.sleep(60)
+      volumeMounts:
+        - name: config
+          mountPath: /config
+  initContainers:
+    - name: config
+      image: REPLACE_PYTHON_IMAGE
+      command: ["python3", "-c"]
+      args:
+        - |
+          import json
+          from pathlib import Path
+          Path("/config/backends.json").write_text(json.dumps(dict(service_discovery="static", routing_logic="roundrobin", static_backends="http://127.0.0.1:18081,http://127.0.0.1:18082", static_models="health-test,health-test", static_model_types="chat,chat", static_backend_health_checks=True)))
+      volumeMounts:
+        - name: config
+          mountPath: /config
+  volumes:
+    - name: config
+      emptyDir: {}
