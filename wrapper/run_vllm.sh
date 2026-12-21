@@ -94,6 +94,35 @@ source "$singularity_env"
 if ($status != 0) exit 2
 source "$lsf_env"
 if ($status != 0) exit 2
+# Optional trusted, mode-specific LSF resource profile.
+set resource_req = "span[hosts=1]"
+if ($?lsf_profile_dir) then
+    echo "$profile" | grep -Ex '[A-Za-z0-9][A-Za-z0-9_.-]*' > /dev/null
+    if ($status != 0) exit 2
+    set resource_file = "$lsf_profile_dir/$mode-$profile.csh"
+    if (! -r "$resource_file") then
+        echo "ERROR: Missing LSF resource profile: $resource_file"
+        exit 2
+    endif
+    unset select_memory_mb rusage_memory_mb
+    source "$resource_file"
+    if ($status != 0) exit 2
+    if (! $?select_memory_mb || ! $?rusage_memory_mb || ! $?queue || ! $?slots) then
+        echo "ERROR: Incomplete LSF resource profile"
+        exit 2
+    endif
+    foreach value ( "$select_memory_mb" "$rusage_memory_mb" "$slots" )
+        echo "$value" | grep -Ex '[1-9][0-9]*' > /dev/null
+        if ($status != 0) then
+            echo "ERROR: Memory and slots must be positive integers"
+            exit 2
+        endif
+    end
+    echo "$queue" | grep -Ex '[A-Za-z0-9][A-Za-z0-9_.-]*' > /dev/null
+    if ($status != 0) exit 2
+    set resource_req = "select[mem>$select_memory_mb] rusage[mem=$rusage_memory_mb] span[hosts=1]"
+endif
+echo "`date '+%Y-%m-%dT%H:%M:%S%z'` LSF_RESOURCE_REQUEST queue=$queue slots=$slots $resource_req"
 mkdir -p "$shared_root/logs" "$shared_root/registry"
 if ($status != 0) exit 2
 # Capture submission output and preserve the bsub exit status.
@@ -101,7 +130,7 @@ if ($status != 0) exit 2
 set submit_file = `mktemp`
 if ($status != 0) exit 2
 setenv LC_ALL C
-bsub -q "$queue" -n "$slots" -R "span[hosts=1]" -J "vllm_$profile" -o "$shared_root/logs/%J.log" -e "$shared_root/logs/%J.error" $gpu_args:q bash "$shared_root/wrapper/lsf_vllm_serve.sh" "$shared_root" "$image" "$mode" "$profile" "$profile_dir" "$model_dir" >& "$submit_file"
+bsub -q "$queue" -n "$slots" -R "$resource_req" -J "vllm_$profile" -o "$shared_root/logs/%J.log" -e "$shared_root/logs/%J.error" $gpu_args:q bash "$shared_root/wrapper/lsf_vllm_serve.sh" "$shared_root" "$image" "$mode" "$profile" "$profile_dir" "$model_dir" >& "$submit_file"
 set submit_status = $status
 cat "$submit_file"
 set jobid = `sed -n 's/^Job <\([0-9][0-9]*\)> is submitted.*/\1/p' "$submit_file"`
