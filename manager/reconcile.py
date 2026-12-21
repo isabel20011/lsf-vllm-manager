@@ -4,6 +4,8 @@ Only tracks jobs submitted by this controller. Never kills jobs.
 import argparse
 import fcntl
 import json
+import logging
+import getpass
 import os
 from pathlib import Path
 import re
@@ -12,6 +14,24 @@ import time
 
 ACTIVE = {"PEND", "RUN", "PSUSP", "USUSP", "SSUSP", "WAIT", "UNKWN", "ZOMBI"}
 TERMINAL = {"DONE", "EXIT"}
+LOG = logging.getLogger('controller')
+MISSING = re.compile(r'Job\s+<?([0-9]+)>?\s+is not found\.?', re.I)
+
+def command(args):
+    return subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60, env=dict(os.environ, LC_ALL='C'))
+
+def explicitly_missing(result, job):
+    message = (result.stdout + '\n' + result.stderr).strip()
+    match = MISSING.fullmatch(message)
+    return bool(match and match.group(1) == job)
+
+def scope():
+    output = run(['lsid'])
+    match = re.search(r'My cluster name is\s+(\S+)', output, re.I)
+    if not match:
+        raise RuntimeError('Cannot identify LSF cluster')
+    return [match.group(1), getpass.getuser(), os.getuid()]
+
 
 def save(path, state):
     tmp = path.with_suffix(".tmp")
@@ -25,11 +45,27 @@ def run(args):
     return subprocess.check_output(args, text=True, stderr=subprocess.STDOUT, timeout=60)
 
 def status(job):
-    # Query history-inclusive view; missing/ambiguous results are NOT terminal.
-    output = run(["bjobs", "-a", "-noheader", "-o", "stat", job]).strip()
-    if output not in ACTIVE | TERMINAL:
-        raise RuntimeError("Unknown job status: " + job)
-    return output
+    result = command(["bjobs", "-a", "-noheader", "-o", "stat", job])
+    output = result.stdout.strip()
+    if result.returncode == 0 and not result.stderr.strip() and output in ACTIVE | TERMINAL:
+        return output
+    if not explicitly_missing(result, job):
+        raise RuntimeError("Unknown job status: " + job + " " + (result.stdout + result.stderr).strip()[:500])
+    history = command(["bhist", "-l", job])
+    if not explicitly_missing(history, job):
+        # History output varies by LSF version; never infer absence from it.
+        raise RuntimeError("History requires verification: " + job + " " + (history.stdout + history.stderr).strip()[:500])
+    # Require a successful independent active-job inventory, not just a failed lookup.
+    inventory = command(["bjobs", "-u", "all", "-noheader", "-o", "jobid stat"])
+    if inventory.returncode or inventory.stderr.strip():
+        raise RuntimeError("Active inventory unavailable: " + inventory.stderr.strip()[:500])
+    for line in inventory.stdout.splitlines():
+        fields = line.split()
+        if len(fields) != 2 or not re.fullmatch(r"[0-9]+(?:\[[0-9]+\])?", fields[0]) or fields[1] not in ACTIVE | TERMINAL:
+            raise RuntimeError("Unexpected active inventory format")
+        if fields[0].split("[")[0] == job:
+            raise RuntimeError("Job still present in active inventory: " + job)
+    return "MISSING"
 
 def validate(config):
     if not isinstance(config, list):
@@ -44,9 +80,13 @@ def validate(config):
             raise ValueError("Invalid profile")
         if s["mode"] not in ("cpu", "gpu"):
             raise ValueError("Invalid mode")
-        for k, lo, hi in [("replicas", 0, 8), ("max_submissions", 1, 100), ("retry_seconds", 30, 86400)]:
+        for k, lo, hi in [("replicas", 0, 8), ("retry_seconds", 30, 86400)]:
             if type(s[k]) is not int or not lo <= s[k] <= hi:
                 raise ValueError("Invalid " + k)
+        for key, default, lo, hi in [("max_submissions", 5, 1, 100), ("submission_window_seconds", 3600, 60, 86400), ("missing_confirmations", 3, 2, 20)]:
+            s.setdefault(key, default)
+            if type(s[key]) is not int or not lo <= s[key] <= hi:
+                raise ValueError("Invalid " + key)
         if type(s["enabled"]) is not bool:
             raise ValueError("Invalid enabled")
         if s["mode"] == "gpu" and (type(s.get("gpu_count")) is not int or not 1 <= s["gpu_count"] <= 8):
@@ -59,30 +99,71 @@ def reconcile(config, state, path, wrapper, apply):
         identity = [s["mode"], s["profile"], s.get("gpu_count")]
         entry = state.setdefault(name, {"identity": identity, "jobs": [], "attempts": 0, "last": 0, "uncertain": False})
         if entry["identity"] != identity:
-            print("IDENTITY CHANGED; use new service name", name, flush=True)
-            continue
-        if not s["enabled"]:
-            print("DISABLED", name, flush=True)
-            continue
-        if entry["uncertain"]:
-            print("BLOCKED ambiguous submission; manual reconciliation required", name, flush=True)
+            LOG.error("IDENTITY CHANGED; use new service name: %s", name)
             continue
         try:
-            active = [j for j in entry["jobs"] if status(j) not in TERMINAL]
+            current_scope = scope()
+            if entry.get("scope", current_scope) != current_scope:
+                raise RuntimeError("LSF cluster/account changed")
+            entry["scope"] = current_scope
+            active = []
+            missing = entry.setdefault("missing", {})
+            blocked = False
+            for job in entry["jobs"]:
+                st = status(job)
+                if st == "MISSING":
+                    missing[job] = missing.get(job, 0) + 1
+                    if missing[job] < s["missing_confirmations"]:
+                        active.append(job)
+                        blocked = True
+                        LOG.warning("MISSING_PENDING service=%s job=%s confirmations=%s", name, job, missing[job])
+                    else:
+                        LOG.warning("STALE_REMOVED service=%s job=%s", name, job)
+                        missing.pop(job, None)
+                elif st in TERMINAL:
+                    missing.pop(job, None)
+                    LOG.info("TERMINAL service=%s job=%s status=%s", name, job, st)
+                else:
+                    missing.pop(job, None)
+                    active.append(job)
+            entry["jobs"] = active
         except Exception as e:
-            print("STATUS UNKNOWN; no submission", name, str(e), flush=True)
-            continue
-        entry["jobs"] = active
-        print("STATE", name, "active", len(active), "desired", s["replicas"], "attempts", entry["attempts"], flush=True)
-        if len(active) >= s["replicas"] or entry["attempts"] >= s["max_submissions"] or time.time() - entry["last"] < s["retry_seconds"]:
+            entry["missing"] = {}
+            LOG.warning("STATUS UNKNOWN; no submission service=%s error=%s", name, e)
             if apply:
                 save(path, state)
             continue
+        now = time.time()
+        recent = entry.setdefault("submission_times", [])
+        # Legacy cumulative attempts remain audit-only. Preserve the last known attempt.
+        if not recent and entry.get("last", 0) and not entry.get("window_migrated"):
+            recent.append(entry["last"])
+        entry["window_migrated"] = True
+        entry["submission_times"] = [t for t in recent if t > now - s["submission_window_seconds"]]
+        LOG.info("STATE service=%s active=%s desired=%s attempts=%s recent=%s", name, len(active), s["replicas"], entry["attempts"], len(entry["submission_times"]))
+        if apply:
+            save(path, state)
+        if not s["enabled"]:
+            LOG.info("SKIP service=%s reason=disabled", name)
+            continue
+        if entry["uncertain"] or blocked:
+            LOG.warning("SKIP service=%s reason=uncertain_submission_or_missing_confirmation", name)
+            continue
+        if len(active) >= s["replicas"]:
+            LOG.info("SKIP service=%s reason=replicas_satisfied", name)
+            continue
+        if len(entry["submission_times"]) >= s["max_submissions"]:
+            LOG.warning("SKIP service=%s reason=rolling_submission_limit", name)
+            continue
+        if now - entry["last"] < s["retry_seconds"]:
+            LOG.info("SKIP service=%s reason=cooldown remaining=%.0fs", name, s["retry_seconds"] - (now - entry["last"]))
+            continue
         if not apply:
-            print("WOULD SUBMIT", name, flush=True)
+            LOG.info("WOULD SUBMIT service=%s", name)
             continue
         # Persist intent before bsub: crash/timeout cannot cause blind retry.
         entry.update(uncertain=True, last=time.time(), attempts=entry["attempts"] + 1)
+        entry["submission_times"].append(entry["last"])
         save(path, state)
         args = ["csh", str(wrapper), s["mode"], s["profile"]]
         if s["mode"] == "gpu":
@@ -95,11 +176,12 @@ def reconcile(config, state, path, wrapper, apply):
             entry["jobs"].append(ids[0])
             entry["uncertain"] = False
             save(path, state)
-            print("SUBMITTED", name, ids[0], flush=True)
+            LOG.info("SUBMITTED service=%s job=%s", name, ids[0])
         except Exception as e:
-            print("SUBMISSION BLOCKED", name, type(e).__name__, flush=True)
+            LOG.error("SUBMISSION BLOCKED service=%s error=%s output=%s", name, e, str(getattr(e, "output", ""))[:1000])
 
 def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%dT%H:%M:%S%z")
     p = argparse.ArgumentParser()
     p.add_argument("--desired", required=True, type=Path)
     p.add_argument("--state", required=True, type=Path)
@@ -111,9 +193,16 @@ def main():
     with a.state.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         while True:
-            config = validate(json.loads(a.desired.read_text())["services"])
-            state = json.loads(a.state.read_text()) if a.state.exists() else {}
-            reconcile(config, state, a.state, a.wrapper.resolve(), a.apply)
+            try:
+                config = validate(json.loads(a.desired.read_text())["services"])
+                state = json.loads(a.state.read_text()) if a.state.exists() else {}
+                if not isinstance(state, dict):
+                    raise ValueError("Invalid state object")
+                reconcile(config, state, a.state, a.wrapper.resolve(), a.apply)
+            except Exception:
+                LOG.exception("RECONCILE FAILED; cycle stopped")
+                if not a.watch:
+                    raise
             if not a.watch:
                 break
             time.sleep(10)
