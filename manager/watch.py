@@ -13,6 +13,7 @@ import urllib.request
 REG = Path(os.environ.get("REGISTRY_DIR", "/registry"))
 OUT = Path(os.environ.get("ROUTER_CONFIG", "/config/backends.json"))
 INTERVAL = int(os.environ.get("POLL_SECONDS", "5"))
+NATIVE_HEALTH = os.environ.get("ROUTER_NATIVE_HEALTH", "false").lower() == "true"
 CIDRS = [ipaddress.ip_network(x.strip()) for x in os.environ["ALLOWED_CIDRS"].split(",")]
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -56,12 +57,14 @@ def publish(rows):
     rows = sorted(set(rows))
     # Empty snapshot uses a deliberately unreachable loopback sentinel.
     # Never advertise a real stale backend when all jobs disappear.
+    has_backends = bool(rows)
     if not rows:
         rows = [("http://127.0.0.1:1", "__lsf_unavailable__")]
     config = dict(service_discovery="static", routing_logic="roundrobin",
                   static_backends=",".join(x[0] for x in rows),
                   static_models=",".join(x[1] for x in rows),
-                  static_model_types=",".join("chat" for x in rows))
+                  static_model_types=",".join("chat" for x in rows),
+                  static_backend_health_checks=NATIVE_HEALTH and has_backends)
     content = json.dumps(config, indent=2) + "\n"
     OUT.parent.mkdir(parents=True, exist_ok=True)
     if OUT.exists() and OUT.read_text() == content:
