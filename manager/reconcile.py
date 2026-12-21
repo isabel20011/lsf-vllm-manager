@@ -5,7 +5,7 @@ import argparse
 import fcntl
 import json
 import logging
-import getpass
+import pwd
 import os
 from pathlib import Path
 import re
@@ -30,7 +30,7 @@ def scope():
     match = re.search(r'My cluster name is\s+(\S+)', output, re.I)
     if not match:
         raise RuntimeError('Cannot identify LSF cluster')
-    return [match.group(1), getpass.getuser(), os.getuid()]
+    return [match.group(1), pwd.getpwuid(os.getuid()).pw_name, os.getuid()]
 
 
 def save(path, state):
@@ -52,13 +52,18 @@ def status(job):
     if not explicitly_missing(result, job):
         raise RuntimeError("Unknown job status: " + job + " " + (result.stdout + result.stderr).strip()[:500])
     history = command(["bhist", "-l", job])
-    if not explicitly_missing(history, job):
+    if not explicitly_missing(history, job) and (history.stdout + "\n" + history.stderr).strip() not in {"No matching job found", "No matching job found."}:
         # History output varies by LSF version; never infer absence from it.
         raise RuntimeError("History requires verification: " + job + " " + (history.stdout + history.stderr).strip()[:500])
     # Require a successful independent active-job inventory, not just a failed lookup.
     inventory = command(["bjobs", "-u", "all", "-noheader", "-o", "jobid stat"])
+    message = (inventory.stdout + "\n" + inventory.stderr).strip()
+    if message in {"No unfinished job found", "No unfinished job found."}:
+        return "MISSING"
     if inventory.returncode or inventory.stderr.strip():
         raise RuntimeError("Active inventory unavailable: " + inventory.stderr.strip()[:500])
+    if not inventory.stdout.strip():
+        raise RuntimeError("Empty active inventory without explicit no-job message")
     for line in inventory.stdout.splitlines():
         fields = line.split()
         if len(fields) != 2 or not re.fullmatch(r"[0-9]+(?:\[[0-9]+\])?", fields[0]) or fields[1] not in ACTIVE | TERMINAL:
@@ -92,6 +97,20 @@ def validate(config):
         if s["mode"] == "gpu" and (type(s.get("gpu_count")) is not int or not 1 <= s["gpu_count"] <= 8):
             raise ValueError("Invalid gpu_count")
     return config
+
+def validate_state(state):
+    if not isinstance(state, dict):
+        raise ValueError("Invalid state object")
+    for name, entry in state.items():
+        if not isinstance(entry, dict) or not isinstance(entry.get("identity"), list) or len(entry["identity"]) != 3:
+            raise ValueError("Invalid state identity: " + name)
+        jobs = entry.get("jobs")
+        if not isinstance(jobs, list) or any(not isinstance(j, str) or not j.isdigit() for j in jobs) or len(set(jobs)) != len(jobs):
+            raise ValueError("Invalid state jobs: " + name)
+        if type(entry.get("attempts")) is not int or entry["attempts"] < 0 or type(entry.get("uncertain")) is not bool:
+            raise ValueError("Invalid state counters: " + name)
+        if type(entry.get("last")) not in (int, float):
+            raise ValueError("Invalid state timestamp: " + name)
 
 def reconcile(config, state, path, wrapper, apply):
     for s in config:
@@ -196,8 +215,7 @@ def main():
             try:
                 config = validate(json.loads(a.desired.read_text())["services"])
                 state = json.loads(a.state.read_text()) if a.state.exists() else {}
-                if not isinstance(state, dict):
-                    raise ValueError("Invalid state object")
+                validate_state(state)
                 reconcile(config, state, a.state, a.wrapper.resolve(), a.apply)
             except Exception:
                 LOG.exception("RECONCILE FAILED; cycle stopped")
