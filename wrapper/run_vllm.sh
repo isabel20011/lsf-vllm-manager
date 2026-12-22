@@ -30,24 +30,24 @@ if ($list_profiles == 1) then
     echo "Usage: csh run_vllm.sh mock|cpu|gpu [GPU_COUNT] -p PROFILE [-l LSF_PROFILE] [-e ENV_PROFILE] [--submit-only]"
     echo ""
     echo "------------------------------------------------------------"
-    echo "Model Profiles"
+    echo "Model Profiles (-p)"
     echo "------------------------------------------------------------"
     echo "Path: $profile_dir"
     echo ""
     if (-d "$profile_dir") then
-        find -L "$profile_dir" -maxdepth 1 -type f -name "*.yaml" -printf "%f\n" | sort
+        find -L "$profile_dir" -maxdepth 1 -type f -name "*.yaml" -printf "%f\n" | sort | sed 's/[.]yaml$//'
     else
         echo "(Directory not found)"
     endif
     echo ""
     echo "------------------------------------------------------------"
-    echo "LSF Profiles"
+    echo "LSF Profiles (-l)"
     echo "------------------------------------------------------------"
     if ($?lsf_profile_dir) then
         echo "Path: $lsf_profile_dir"
         echo ""
         if (-d "$lsf_profile_dir") then
-            find -L "$lsf_profile_dir" -maxdepth 1 -type f -name "*.csh" -printf "%f\n" | sort
+            find -L "$lsf_profile_dir" -maxdepth 1 -type f -name "*.csh" -printf "%f\n" | sort | sed 's/[.]csh$//'
         else
             echo "(Directory not found)"
         endif
@@ -56,13 +56,13 @@ if ($list_profiles == 1) then
     endif
     echo ""
     echo "------------------------------------------------------------"
-    echo "ENV Profiles"
+    echo "ENV Profiles (-e)"
     echo "------------------------------------------------------------"
     if ($?env_profile_dir) then
         echo "Path: $env_profile_dir"
         echo ""
         if (-d "$env_profile_dir") then
-            find -L "$env_profile_dir" -maxdepth 1 -type f -name "*.env" -printf "%f\n" | sort
+            find -L "$env_profile_dir" -maxdepth 1 -type f -name "*.env" -printf "%f\n" | sort | sed 's/[.]env$//'
         else
             echo "(Directory not found)"
         endif
