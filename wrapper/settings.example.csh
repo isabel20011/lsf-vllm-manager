@@ -11,5 +11,6 @@ set mock_image = "$gpu_image"
 set queue = "normal"
 set slots = 4
 
-# Optional: require a trusted mode-profile.csh for every new submission.
-# set lsf_profile_dir = "$shared_root/lsf-profiles"
+# Optional profile directories; selection is explicit via -l / -e.
+set lsf_profile_dir = "$shared_root/lsf-profiles"
+set env_profile_dir = "$shared_root/env-profiles"
