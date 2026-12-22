@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 root=$1 image=$2 mode=$3 profile=$4 profile_dir=$5 model_dir=$6
-model_conf="$profile_dir/$profile.yaml"
+model_conf="$profile_dir/$profile"
 env_file=${7:--} inline_env=${8:--}
 [[ "$profile" =~ ^[A-Za-z0-9_.-]+$ ]] || exit 2
 [[ "${LSB_JOBID:-}" =~ ^[0-9]+$ ]] || { echo "LSF job required"; exit 2; }
