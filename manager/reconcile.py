@@ -2,6 +2,8 @@
 Only tracks jobs submitted by this controller. Never kills jobs.
 """
 import argparse
+import base64
+import hashlib
 import fcntl
 import json
 import logging
@@ -83,6 +85,20 @@ def validate(config):
         names.add(name)
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", s["profile"]):
             raise ValueError("Invalid profile")
+        for key in ("lsf_profile", "env_profile"):
+            if s.get(key) is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", s[key]):
+                raise ValueError("Invalid " + key)
+        env = s.get("env", [])
+        if not isinstance(env, list):
+            raise ValueError("env must be a list")
+        seen = set()
+        for item in env:
+            if not isinstance(item, dict) or set(item) != {"name", "value"} or not isinstance(item["name"], str) or not isinstance(item["value"], str):
+                raise ValueError("env requires name/value strings")
+            key = item["name"]
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) or key in seen or key == "CUDA_VISIBLE_DEVICES" or key.startswith(("LSB_", "LSF_", "SINGULARITY", "APPTAINER")) or any(c in item["value"] for c in ("\x00", "\n", "\r")):
+                raise ValueError("Invalid or reserved env variable")
+            seen.add(key)
         if s["mode"] not in ("cpu", "gpu"):
             raise ValueError("Invalid mode")
         for k, lo, hi in [("replicas", 0, 8), ("retry_seconds", 30, 86400)]:
@@ -120,6 +136,12 @@ def reconcile(config, state, path, wrapper, apply):
         if entry["identity"] != identity:
             LOG.error("IDENTITY CHANGED; use new service name: %s", name)
             continue
+        launch = {"lsf_profile": s.get("lsf_profile"), "env_profile": s.get("env_profile"), "env": sorted(s.get("env", []), key=lambda x: x["name"])}
+        fingerprint = hashlib.sha256(json.dumps(launch, sort_keys=True).encode()).hexdigest()
+        if entry.get("launch_fingerprint", fingerprint) != fingerprint or ("launch_fingerprint" not in entry and (entry["jobs"] or entry["uncertain"]) and any(launch.values())):
+            LOG.error("LAUNCH CONFIG CHANGED; use new service name after retiring old jobs: %s", name)
+            continue
+        entry["launch_fingerprint"] = fingerprint
         try:
             current_scope = scope()
             if entry.get("scope", current_scope) != current_scope:
@@ -184,9 +206,15 @@ def reconcile(config, state, path, wrapper, apply):
         entry.update(uncertain=True, last=time.time(), attempts=entry["attempts"] + 1)
         entry["submission_times"].append(entry["last"])
         save(path, state)
-        args = ["csh", str(wrapper), s["mode"], s["profile"]]
+        args = ["csh", str(wrapper), s["mode"]]
         if s["mode"] == "gpu":
             args.append(str(s["gpu_count"]))
+        args += ["-p", s["profile"]]
+        for key, flag in (("lsf_profile", "-l"), ("env_profile", "-e")):
+            if s.get(key):
+                args += [flag, s[key]]
+        if s.get("env"):
+            args += ["--env-json-b64", base64.b64encode(json.dumps(s["env"]).encode()).decode()]
         try:
             out = run(args + ["--submit-only"])
             ids = re.findall(r"^SUBMITTED_JOB_ID=([0-9]+)$", out, re.M)
@@ -197,7 +225,7 @@ def reconcile(config, state, path, wrapper, apply):
             save(path, state)
             LOG.info("SUBMITTED service=%s job=%s", name, ids[0])
         except Exception as e:
-            LOG.error("SUBMISSION BLOCKED service=%s error=%s output=%s", name, e, str(getattr(e, "output", ""))[:1000])
+            LOG.error("SUBMISSION BLOCKED service=%s error_type=%s", name, type(e).__name__)
 
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%dT%H:%M:%S%z")
