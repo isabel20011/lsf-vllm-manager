@@ -206,10 +206,9 @@ def reconcile(config, state, path, wrapper, apply):
         entry.update(uncertain=True, last=time.time(), attempts=entry["attempts"] + 1)
         entry["submission_times"].append(entry["last"])
         save(path, state)
-        args = ["csh", str(wrapper), s["mode"]]
+        args = ["csh", str(wrapper), s["profile"], "-m", s["mode"]]
         if s["mode"] == "gpu":
-            args.append(str(s["gpu_count"]))
-        args += ["-p", s["profile"]]
+            args += ["-g", str(s["gpu_count"])]
         for key, flag in (("lsf_profile", "-l"), ("env_profile", "-e")):
             if s.get(key):
                 args += [flag, s[key]]
