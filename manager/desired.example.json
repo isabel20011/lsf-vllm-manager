@@ -2,7 +2,7 @@
   "services": [
     {
       "name": "qwen-cpu-test",
-      "profile": "qwen2.5-0.5b-cpu",
+      "profile": "qwen2.5-0.5b-cpu.yaml",
       "mode": "cpu",
       "replicas": 1,
       "enabled": false,
