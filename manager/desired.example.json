@@ -9,7 +9,10 @@
       "max_submissions": 5,
       "retry_seconds": 30,
       "submission_window_seconds": 3600,
-      "missing_confirmations": 3
+      "missing_confirmations": 3,
+      "lsf_profile": null,
+      "env_profile": null,
+      "env": []
     }
   ]
 }
