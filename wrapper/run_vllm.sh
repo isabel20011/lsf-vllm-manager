@@ -1,9 +1,9 @@
 #!/bin/csh -f
-# Usage: csh run_vllm.sh mock|cpu|gpu [GPU_COUNT] -p PROFILE [-l LSF_PROFILE] [-e ENV_PROFILE] [--submit-only]
+# Usage: csh run_vllm.csh MODEL_FILE [-m cpu|gpu|mock] [-g GPU_COUNT] [-l LSF_PROFILE] [-e ENV_PROFILE] [--submit-only]
 if ($#argv == 1) then
     if ("$argv[1]" == "--help" || "$argv[1]" == "-h") then
-        echo "Usage: csh run_vllm.sh mock|cpu|gpu [GPU_COUNT] -p PROFILE [-l LSF_PROFILE] [-e ENV_PROFILE] [--submit-only]"
-        echo "Run without arguments or with cpu, gpu, or mock to list available profiles."
+        echo "Usage: csh run_vllm.csh MODEL_FILE [-m cpu|gpu|mock] [-g GPU_COUNT] [-l LSF_PROFILE] [-e ENV_PROFILE] [--submit-only]"
+        echo "Default mode: cpu. GPU requires -m gpu -g GPU_COUNT."
         exit 0
     endif
 endif
@@ -27,15 +27,16 @@ if ($#argv == 1) then
 endif
 if ($list_profiles == 1) then
     echo ""
-    echo "Usage: csh run_vllm.sh mock|cpu|gpu [GPU_COUNT] -p PROFILE [-l LSF_PROFILE] [-e ENV_PROFILE] [--submit-only]"
+    echo "Usage: csh run_vllm.csh MODEL_FILE [-m cpu|gpu|mock] [-g GPU_COUNT] [-l LSF_PROFILE] [-e ENV_PROFILE] [--submit-only]"
+    echo "Default mode: cpu. Enter complete filenames including extensions."
     echo ""
     echo "------------------------------------------------------------"
-    echo "Model Profiles (-p)"
+    echo "Model Profiles"
     echo "------------------------------------------------------------"
     echo "Path: $profile_dir"
     echo ""
     if (-d "$profile_dir") then
-        find -L "$profile_dir" -maxdepth 1 -type f -name "*.yaml" -printf "%f\n" | sort | sed 's/[.]yaml$//'
+        find -L "$profile_dir" -maxdepth 1 -type f -name "*.yaml" -printf "%f\n" | sort
     else
         echo "(Directory not found)"
     endif
@@ -47,7 +48,7 @@ if ($list_profiles == 1) then
         echo "Path: $lsf_profile_dir"
         echo ""
         if (-d "$lsf_profile_dir") then
-            find -L "$lsf_profile_dir" -maxdepth 1 -type f -name "*.csh" -printf "%f\n" | sort | sed 's/[.]csh$//'
+            find -L "$lsf_profile_dir" -maxdepth 1 -type f -name "*.csh" -printf "%f\n" | sort
         else
             echo "(Directory not found)"
         endif
@@ -62,7 +63,7 @@ if ($list_profiles == 1) then
         echo "Path: $env_profile_dir"
         echo ""
         if (-d "$env_profile_dir") then
-            find -L "$env_profile_dir" -maxdepth 1 -type f -name "*.env" -printf "%f\n" | sort | sed 's/[.]env$//'
+            find -L "$env_profile_dir" -maxdepth 1 -type f -name "*.env" -printf "%f\n" | sort
         else
             echo "(Directory not found)"
         endif
@@ -74,8 +75,8 @@ if ($list_profiles == 1) then
     echo ""
     exit 0
 endif
-if ($#argv < 2) then
-    echo "ERROR: Usage: csh run_vllm.sh mock|cpu|gpu [GPU_COUNT] -p PROFILE [-l LSF_PROFILE] [-e ENV_PROFILE] [--submit-only]"
+if ($#argv < 1) then
+    echo "ERROR: Usage: csh run_vllm.csh MODEL_FILE [-m cpu|gpu|mock] [-g GPU_COUNT] [-l LSF_PROFILE] [-e ENV_PROFILE] [--submit-only]"
     exit 2
 endif
 set submit_only = 0
@@ -85,42 +86,23 @@ if ("$argv[$#argv]" == "--submit-only") then
     @ last --
     set argv = ( $argv[1-$last]:q )
 endif
-if ($#argv < 2) exit 2
-set mode = "$argv[1]"
-set profile = ""
+if ($#argv < 1) exit 2
+set mode = "cpu"
+set profile = "$argv[1]"
 set lsf_profile = ""
 set env_profile = ""
 set inline_env = "-"
 set gpu_args = ()
 set gpu_count = ""
 shift argv
-# Legacy positional syntax remains supported.
-if ($#argv > 0) then
-    echo "$argv[1]" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9_.-]*$'
-    if ($status == 0) then
-        if ("$mode" == "gpu") then
-            echo "$argv[1]" | grep -Eq '^[1-9][0-9]*$'
-            if ($status == 0) then
-                set gpu_count = "$argv[1]"
-                shift argv
-            else
-                set profile = "$argv[1]"
-                shift argv
-                if ($#argv == 0) exit 2
-                set gpu_count = "$argv[1]"
-                shift argv
-            endif
-        else
-            set profile = "$argv[1]"
-            shift argv
-        endif
-    endif
-endif
 while ($#argv > 0)
     if ($#argv < 2) exit 2
     switch ("$argv[1]")
-        case -p:
-            set profile = "$argv[2]"
+        case -m:
+            set mode = "$argv[2]"
+            breaksw
+        case -g:
+            set gpu_count = "$argv[2]"
             breaksw
         case -l:
             set lsf_profile = "$argv[2]"
@@ -151,11 +133,14 @@ if ("$mode" == "gpu") then
     set gpu_args = ( -gpu "num=${gpu_count}:mode=exclusive_process" )
 else if ("$mode" != "cpu" && "$mode" != "mock") then
     exit 2
+else if ("$gpu_count" != "") then
+    echo "ERROR: -g requires -m gpu"
+    exit 2
 endif
 set env_file = "-"
 if ("$env_profile" != "") then
     if (! $?env_profile_dir) exit 2
-    set env_file = "$env_profile_dir/$env_profile.env"
+    set env_file = "$env_profile_dir/$env_profile"
     if (! -r "$env_file") then
         echo "ERROR: Missing ENV profile: $env_file"
         exit 2
@@ -177,7 +162,7 @@ if (! -r "$image") then
     exit 2
 endif
 if ("$mode" != "mock") then
-    if (! -r "$profile_dir/$profile.yaml" || ! -d "$model_dir") then
+    if (! -r "$profile_dir/$profile" || ! -d "$model_dir") then
         echo "ERROR: Profile or model directory not accessible."
         exit 2
     endif
@@ -193,7 +178,7 @@ if ("$lsf_profile" != "") then
         echo "ERROR: Set lsf_profile_dir in settings.csh"
         exit 2
     endif
-    set resource_file = "$lsf_profile_dir/$lsf_profile.csh"
+    set resource_file = "$lsf_profile_dir/$lsf_profile"
     if (! -r "$resource_file") then
         echo "ERROR: Missing LSF resource profile: $resource_file"
         exit 2
