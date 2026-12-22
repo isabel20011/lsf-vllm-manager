@@ -33,10 +33,12 @@ if ($list_profiles == 1) then
         echo "LSF profiles: $lsf_profile_dir"
         if (-d "$lsf_profile_dir") find -L "$lsf_profile_dir" -maxdepth 1 -type f -name "*.csh" -printf "%f\n" | sort
     endif
+    if (! $?lsf_profile_dir) echo "LSF profiles: not configured"
     if ($?env_profile_dir) then
         echo "ENV profiles: $env_profile_dir"
         if (-d "$env_profile_dir") find -L "$env_profile_dir" -maxdepth 1 -type f -name "*.env" -printf "%f\n" | sort
     endif
+    if (! $?env_profile_dir) echo "ENV profiles: not configured"
     exit 0
 endif
 if ($#argv < 2) then
