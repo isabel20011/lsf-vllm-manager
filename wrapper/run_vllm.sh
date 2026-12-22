@@ -26,19 +26,52 @@ if ($#argv == 1) then
     if ("$argv[1]" == "cpu" || "$argv[1]" == "gpu" || "$argv[1]" == "mock") set list_profiles = 1
 endif
 if ($list_profiles == 1) then
+    echo ""
     echo "Usage: csh run_vllm.sh mock|cpu|gpu [GPU_COUNT] -p PROFILE [-l LSF_PROFILE] [-e ENV_PROFILE] [--submit-only]"
-    echo "Model profiles: $profile_dir"
-    if (-d "$profile_dir") find -L "$profile_dir" -maxdepth 1 -type f -name "*.yaml" -printf "%f\n" | sort
+    echo ""
+    echo "------------------------------------------------------------"
+    echo "Model Profiles"
+    echo "------------------------------------------------------------"
+    echo "Path: $profile_dir"
+    echo ""
+    if (-d "$profile_dir") then
+        find -L "$profile_dir" -maxdepth 1 -type f -name "*.yaml" -printf "%f\n" | sort
+    else
+        echo "(Directory not found)"
+    endif
+    echo ""
+    echo "------------------------------------------------------------"
+    echo "LSF Profiles"
+    echo "------------------------------------------------------------"
     if ($?lsf_profile_dir) then
-        echo "LSF profiles: $lsf_profile_dir"
-        if (-d "$lsf_profile_dir") find -L "$lsf_profile_dir" -maxdepth 1 -type f -name "*.csh" -printf "%f\n" | sort
+        echo "Path: $lsf_profile_dir"
+        echo ""
+        if (-d "$lsf_profile_dir") then
+            find -L "$lsf_profile_dir" -maxdepth 1 -type f -name "*.csh" -printf "%f\n" | sort
+        else
+            echo "(Directory not found)"
+        endif
+    else
+        echo "(Not configured)"
     endif
-    if (! $?lsf_profile_dir) echo "LSF profiles: not configured"
+    echo ""
+    echo "------------------------------------------------------------"
+    echo "ENV Profiles"
+    echo "------------------------------------------------------------"
     if ($?env_profile_dir) then
-        echo "ENV profiles: $env_profile_dir"
-        if (-d "$env_profile_dir") find -L "$env_profile_dir" -maxdepth 1 -type f -name "*.env" -printf "%f\n" | sort
+        echo "Path: $env_profile_dir"
+        echo ""
+        if (-d "$env_profile_dir") then
+            find -L "$env_profile_dir" -maxdepth 1 -type f -name "*.env" -printf "%f\n" | sort
+        else
+            echo "(Directory not found)"
+        endif
+    else
+        echo "(Not configured)"
     endif
-    if (! $?env_profile_dir) echo "ENV profiles: not configured"
+    echo ""
+    echo "------------------------------------------------------------"
+    echo ""
     exit 0
 endif
 if ($#argv < 2) then
