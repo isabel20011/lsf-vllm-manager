@@ -1,0 +1,14 @@
+services:
+  - name: qwen-cpu-test
+    profile: qwen2.5-0.5b-cpu.yaml
+    mode: cpu
+    replicas: 1
+    enabled: false
+    lsf_profile: null
+    env_profile: null
+    env: []
+    retry_seconds: 30
+    max_submissions: 5
+    submission_window_seconds: 3600
+    missing_confirmations: 3
+    scale_in_grace_seconds: 60
