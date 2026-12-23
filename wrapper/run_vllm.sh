@@ -173,6 +173,8 @@ source "$lsf_env"
 if ($status != 0) exit 2
 # Optional explicitly selected trusted LSF profile.
 set resource_req = "span[hosts=1]"
+set hostgroup = ""
+set host_args = ()
 if ("$lsf_profile" != "") then
     if (! $?lsf_profile_dir) then
         echo "ERROR: Set lsf_profile_dir in settings.csh"
@@ -195,6 +197,12 @@ if ("$lsf_profile" != "") then
     if ($status != 0) exit 2
     # Memory scheduling remains on hold.
 endif
+if ("$hostgroup" != "") then
+    echo "$hostgroup" | grep -Ex '[A-Za-z0-9][A-Za-z0-9_.-]*' > /dev/null
+    if ($status != 0) exit 2
+    set host_args = ( -m "$hostgroup" )
+endif
+echo "LSF_HOSTGROUP=$hostgroup"
 echo "`date '+%Y-%m-%dT%H:%M:%S%z'` LSF_RESOURCE_REQUEST queue=$queue slots=$slots $resource_req"
 mkdir -p "$shared_root/logs" "$shared_root/registry"
 if ($status != 0) exit 2
@@ -203,7 +211,7 @@ if ($status != 0) exit 2
 set submit_file = `mktemp`
 if ($status != 0) exit 2
 setenv LC_ALL C
-bsub -q "$queue" -n "$slots" -R "$resource_req" -J "vllm_$profile" -o "$shared_root/logs/%J.log" -e "$shared_root/logs/%J.error" $gpu_args:q bash "$shared_root/wrapper/lsf_vllm_serve.sh" "$shared_root" "$image" "$mode" "$profile" "$profile_dir" "$model_dir" "$env_file" "$inline_env" >& "$submit_file"
+bsub -q "$queue" -n "$slots" -R "$resource_req" -J "vllm_$profile" -o "$shared_root/logs/%J.log" -e "$shared_root/logs/%J.error" $host_args:q $gpu_args:q bash "$shared_root/wrapper/lsf_vllm_serve.sh" "$shared_root" "$image" "$mode" "$profile" "$profile_dir" "$model_dir" "$env_file" "$inline_env" >& "$submit_file"
 set submit_status = $status
 cat "$submit_file"
 set jobid = `sed -n 's/^Job <\([0-9][0-9]*\)> is submitted.*/\1/p' "$submit_file"`
