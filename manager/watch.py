@@ -18,6 +18,8 @@ CIDRS = [ipaddress.ip_network(x.strip()) for x in os.environ["ALLOWED_CIDRS"].sp
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 def probe(path):
+    if path.with_suffix(".drain").exists():
+        return []
     d = json.loads(path.read_text())
     job = path.stem
     if not job.isdigit() or d["job_id"] != job or d["mode"] not in ("cpu", "gpu"):
