@@ -1,5 +1,5 @@
 """Single-writer LSF reconciler. Run on an authorized submission host.
-Only tracks jobs submitted by this controller. Never kills jobs.
+Only tracks jobs submitted by this controller. Optional managed scale-in.
 """
 import argparse
 import base64
@@ -74,6 +74,54 @@ def status(job):
             raise RuntimeError("Job still present in active inventory: " + job)
     return "MISSING"
 
+def load_desired(path):
+    if path.suffix.lower() in (".yaml", ".yml"):
+        import yaml
+        return yaml.safe_load(path.read_text())["services"]
+    return json.loads(path.read_text())["services"]
+
+
+def scale_in(s, entry, statuses, registry, apply, path, state):
+    # Explicit opt-in via --registry-dir. Never adopt external jobs.
+    if registry is None:
+        return
+    draining = entry.setdefault("draining", {})
+    excess = max(0, len(entry["jobs"]) - s["replicas"])
+    candidates = sorted(entry["jobs"], key=lambda j: (statuses.get(j) != "PEND", -int(j)))
+    selected = set(candidates[:excess])
+    for job in list(draining):
+        if job not in selected:
+            if apply:
+                (registry / (job + ".drain")).unlink(missing_ok=True)
+                draining.pop(job)
+    for job in candidates[:excess]:
+        st = statuses.get(job)
+        if st not in {"PEND", "RUN", "PSUSP", "USUSP", "SSUSP"}:
+            continue
+        LOG.info("SCALE_IN service=%s job=%s status=%s", s["name"], job, st)
+        if not apply:
+            continue
+        # Verify current owner and expected wrapper job name before any kill.
+        info = command(["bjobs", "-noheader", "-o", "user job_name", job])
+        if info.returncode or info.stderr.strip() or info.stdout.split() != [scope()[1], "vllm_" + s["profile"]]:
+            LOG.warning("SCALE_IN ownership/name verification failed job=%s", job)
+            continue
+        marker = registry / (job + ".drain")
+        if job not in draining or not marker.exists():
+            marker.touch()
+            draining[job] = time.time()
+            save(path, state)
+        if st != "PEND" and time.time() - draining[job] < s["scale_in_grace_seconds"]:
+            continue
+        if status(job) != st:
+            continue
+        result = command(["bkill", job])
+        LOG.info("BKILL job=%s rc=%s", job, result.returncode)
+        # Retain state until LSF confirms terminal; retry only after grace.
+        draining[job] = time.time()
+        save(path, state)
+
+
 def validate(config):
     if not isinstance(config, list):
         raise ValueError("services must be a list")
@@ -104,7 +152,7 @@ def validate(config):
         for k, lo, hi in [("replicas", 0, 8), ("retry_seconds", 30, 86400)]:
             if type(s[k]) is not int or not lo <= s[k] <= hi:
                 raise ValueError("Invalid " + k)
-        for key, default, lo, hi in [("max_submissions", 5, 1, 100), ("submission_window_seconds", 3600, 60, 86400), ("missing_confirmations", 3, 2, 20)]:
+        for key, default, lo, hi in [("max_submissions", 5, 1, 100), ("submission_window_seconds", 3600, 60, 86400), ("missing_confirmations", 3, 2, 20), ("scale_in_grace_seconds", 60, 30, 3600)]:
             s.setdefault(key, default)
             if type(s[key]) is not int or not lo <= s[key] <= hi:
                 raise ValueError("Invalid " + key)
@@ -128,7 +176,7 @@ def validate_state(state):
         if type(entry.get("last")) not in (int, float):
             raise ValueError("Invalid state timestamp: " + name)
 
-def reconcile(config, state, path, wrapper, apply):
+def reconcile(config, state, path, wrapper, apply, registry=None):
     for s in config:
         name = s["name"]
         identity = [s["mode"], s["profile"], s.get("gpu_count")]
@@ -148,10 +196,12 @@ def reconcile(config, state, path, wrapper, apply):
                 raise RuntimeError("LSF cluster/account changed")
             entry["scope"] = current_scope
             active = []
+            statuses = {}
             missing = entry.setdefault("missing", {})
             blocked = False
             for job in entry["jobs"]:
                 st = status(job)
+                statuses[job] = st
                 if st == "MISSING":
                     missing[job] = missing.get(job, 0) + 1
                     if missing[job] < s["missing_confirmations"]:
@@ -190,6 +240,8 @@ def reconcile(config, state, path, wrapper, apply):
         if entry["uncertain"] or blocked:
             LOG.warning("SKIP service=%s reason=uncertain_submission_or_missing_confirmation", name)
             continue
+        if registry is not None:
+            scale_in(s, entry, statuses, registry, apply, path, state)
         if len(active) >= s["replicas"]:
             LOG.info("SKIP service=%s reason=replicas_satisfied", name)
             continue
@@ -232,18 +284,27 @@ def main():
     p.add_argument("--desired", required=True, type=Path)
     p.add_argument("--state", required=True, type=Path)
     p.add_argument("--wrapper", required=True, type=Path)
+    p.add_argument("--registry-dir", type=Path, help="Enable managed scale-in and registry GC using shared registry")
     p.add_argument("--apply", action="store_true")
     p.add_argument("--watch", action="store_true")
     a = p.parse_args()
     os.umask(0o077)
+    if a.registry_dir is not None and not a.registry_dir.is_dir():
+        p.error("--registry-dir must be an existing shared registry directory")
+    if a.registry_dir is not None:
+        from registry_gc import collect
+    last_gc = 0
     with a.state.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         while True:
             try:
-                config = validate(json.loads(a.desired.read_text())["services"])
+                config = validate(load_desired(a.desired))
                 state = json.loads(a.state.read_text()) if a.state.exists() else {}
                 validate_state(state)
-                reconcile(config, state, a.state, a.wrapper.resolve(), a.apply)
+                reconcile(config, state, a.state, a.wrapper.resolve(), a.apply, a.registry_dir)
+                if a.registry_dir is not None and a.apply and time.time() - last_gc >= 300:
+                    collect(a.registry_dir, a.state.with_suffix(".gc.json"), status)
+                    last_gc = time.time()
             except Exception:
                 LOG.exception("RECONCILE FAILED; cycle stopped")
                 if not a.watch:
