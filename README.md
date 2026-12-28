@@ -2,26 +2,88 @@
 
 기존 K3s 추론 서비스와 LSF 기반 vLLM 서비스를 병행 운영하기 위한 배포·상태 관리·서비스 탐색 도구다. 기존 Singularity SIF, 모델 가중치, Model Profile 및 LiteLLM을 재사용한다.
 
-> 이 README는 2026-12-24 기준 최신 사용 가이드다. 이전 PoC 문서의 mode-first 명령어, 확장자 생략 방식 및 초기 로그 경로보다 이 문서를 우선한다.
+> 이 README는 2026-12-28 기준 최신 사용 가이드다. 이전 PoC 문서의 mode-first 명령어, 확장자 생략 방식 및 초기 로그 경로보다 이 문서를 우선한다.
 
 ## API 기반 배포 (MVP, 2026-12-28)
 
-[API / CLI 설치 및 Hands-on 가이드](docs/api-mvp.md)
+[API / CLI 상세 가이드](docs/api-mvp.md)
 
-기존 Controller를 그대로 실행하고 별도 터미널에서 동일 desired/state 경로로 API Server를 실행한다. API는 loopback 전용이며 LSFCTL_TOKEN 인증이 필요하다. 자세한 토큰 설정은 위 가이드 참조.
+기본 API Lifecycle 현장 검증 완료. 기존 Controller를 6.2의 --apply --watch --registry-dir 옵션으로 실행하고 동일 desired/state 경로를 사용한다.
+
+### API Server 실행
+
+프로젝트 루트의 별도 터미널에서:
 
 ```csh
-python3 -u manager/api_server.py --desired ./lsf-controller-test/desired.yaml --state ./lsf-controller-test/state.json
+setenv LSFCTL_TOKEN `python3 -c 'import secrets; print(secrets.token_hex(32))'`
+python3 -u manager/api_server.py --desired ./lsf-controller-test/desired.yaml --state ./lsf-controller-test/state.json --port 18999 |& tee -a logs/api-server.log
+```
+
+코드 기본 포트는 18080이나 현장에서는 404 및 요청 로그 미출력 현상으로 18999를 사용한다. 정확한 장애 원인은 미확인이다. API는 loopback 전용이며 토큰을 공개 저장소에 남기지 않는다.
+
+### CLI 사용
+
+동일 호스트의 별도 터미널에서 동일 토큰 설정:
+
+```csh
+setenv LSFCTL_ENDPOINT http://127.0.0.1:18999
+setenv LSFCTL_TOKEN "REPLACE_WITH_SAME_TOKEN"
+python3 ./lsfctl get deployments
+```
+
+api-test.yaml 예시 (실제 Profile 파일명 사용):
+
+```yaml
+services:
+  - name: api-qwen-test
+    profile: qwen2.5-0.5b-cpu.yaml
+    mode: cpu
+    replicas: 1
+    enabled: true
+    retry_seconds: 30
+    env_profile: cpu.env
 ```
 
 ```csh
-python3 lsfctl apply -f qwen.yaml
-python3 lsfctl get deployments
-python3 lsfctl scale api-qwen-test --replicas 2
-python3 lsfctl delete api-qwen-test
+python3 ./lsfctl apply -f api-test.yaml
+python3 ./lsfctl get deployments
+python3 ./lsfctl scale api-qwen-test --replicas 2
+python3 ./lsfctl scale api-qwen-test --replicas 1
+python3 ./lsfctl delete api-qwen-test
+python3 ./lsfctl apply -f api-test.yaml
 ```
 
-기존 services YAML 형식을 재사용한다. apply는 이름별 upsert, delete는 replicas=0으로 변경하는 논리 삭제다. API 성공은 설정 저장 완료이며 실제 Job 준비 완료가 아니다. Controller는 기존 --apply --watch --registry-dir 옵션으로 실행한다. API 사용 중 desired 직접 수정 금지. 신규 Python 의존성 없음. RollingUpdate 및 launch 설정 변경은 미지원. 실제 HPC 검증 필요.
+각 단계의 Job 상태가 안정된 후 다음 명령을 실행한다. apply는 이름별 upsert, delete는 replicas=0 및 enabled=true로 변경하는 논리 삭제다. API 성공(202)은 설정 저장 완료이며 실제 Job 준비 완료가 아니다. TRACKED는 관리 Job ID 수이며 READY 수가 아니다. bjobs, Controller 로그 및 실제 추론으로 확인한다. API 사용 중 desired 직접 수정 금지. YAML 주석/서식은 유지되지 않는다. 신규 Python 의존성 없음. RollingUpdate 및 launch 설정 참조/inline env 변경은 미지원이며 동일 파일명 내부 변경은 감지하지 않는다.
+
+### API 장애 확인
+
+```csh
+tail -f logs/api-server.log
+ss -lntp | grep 18999
+ps -ef | grep '[a]pi_server.py'
+curl -q --noproxy '*' -i -H "Authorization: Bearer $LSFCTL_TOKEN" http://127.0.0.1:18999/healthz
+curl -q --noproxy '*' -i -H "Authorization: Bearer $LSFCTL_TOKEN" http://127.0.0.1:18999/api/v1/deployments
+```
+
+정상 인증은 200, 토큰 누락/불일치는 401이다. 404와 요청 로그 미출력이 함께 발생하면 Endpoint, 포트, 실행 호스트 및 응답 서버를 확인한다. API 재시작 시 기존 Controller와 Job은 유지된다.
+
+### 현장 검증 결과
+
+사용자 보고 및 체크리스트 기준:
+
+| 항목 | 결과 |
+|---|---|
+| API 기동, 인증, 조회 (18999) | PASS |
+| 신규 배포, 동일 설정 재적용 중복 방지 | PASS |
+| Scale-out 1→2, Scale-in 2→1 | PASS |
+| 종료 1→0 및 재배포 | PASS |
+| API 종료 중 서빙 유지, 재시작 후 조회 | PASS |
+| Controller 재시작 중복 방지, Job 강제 종료 후 복구 | PASS |
+| 잘못된 토큰 및 토큰 누락 | PASS (401) |
+| replicas -1, 9 및 API 문자열 입력 | PASS (400) |
+| CLI 문자열 입력 거부, 기존 목표값/Job 유지 | PASS |
+
+다음 단계: API Server/Controller K3s 이관, 모니터링 연동, 안전한 설정 변경 재배포 검토. 별도 DB/Redis/UI는 보류한다.
 
 ## 1. 전체 구조
 
@@ -32,7 +94,9 @@ flowchart TD
     L --> K[기존 K3s vLLM]
     L --> R[K3s OSS Router]
     R --> V[LSF vLLM Jobs]
-    D[desired.yaml] --> C[Controller: reconcile.py]
+    CLI[lsfctl] --> API[API Server]
+    API --> D[desired.yaml]
+    D --> C[Controller: reconcile.py]
     C --> S[state.json]
     C --> W[Wrapper: run_vllm.sh]
     W --> B[LSF bsub / Scheduler]
@@ -50,6 +114,7 @@ flowchart TD
 
 | 구성 요소 | 실행 위치 | 역할 |
 |---|---|---|
+| CLI / API Server | LSF 제출 호스트 | 인증 및 목표 상태 조회/변경 |
 | Wrapper | LSF 제출 호스트 | Profile 로딩 및 bsub |
 | Runner | LSF 실행 호스트 | IP/Port 결정, Registry 생성, Singularity 실행 |
 | Controller | LSF 제출 호스트 | Desired State, Replica, 종료 Job 복구, Scale-in, GC |
@@ -239,7 +304,7 @@ python3 wrapper/verify_vllm.py JOB_ID
 
 JOB_ID 등 대문자 자리표시자는 실제 값으로 교체한다. RUN 및 Registry 생성만으로 준비 완료를 의미하지 않는다. /health, /v1/models 및 실제 추론까지 확인한다. LSF 로그 파일은 정책에 따라 늦게 기록될 수 있다.
 
-수동 Job 종료: bkill JOB_ID. Controller가 관리하는 Job은 직접 종료하면 자동 재배포될 수 있으므로 정상적인 축소에는 desired.yaml을 사용한다.
+수동 Job 종료: bkill JOB_ID. Controller가 관리하는 Job은 직접 종료하면 자동 재배포될 수 있으므로 정상적인 축소에는 lsfctl scale/delete를 사용한다 (API 미사용 시 desired.yaml).
 
 ## 5. Router 및 Discovery Manager 구성 (K3s)
 
@@ -372,6 +437,8 @@ python3 -u manager/reconcile.py \
 
 ### 6.3 운영 명령 및 Replica 관리
 
+API 운영 시 상단 lsfctl 명령을 우선 사용한다. 아래 표는 목표 상태의 의미이며 API 사용 중 직접 편집하지 않는다.
+
 | 목적 | desired 설정 |
 |---|---|
 | 시작 / 재개 | enabled: true, replicas: N |
@@ -404,9 +471,9 @@ replicas, enabled, 재시도 및 유예 시간은 반복 실행 중 변경 가�
 
 현재 안전한 설정 교체 절차:
 
-1. 기존 배포 설정을 그대로 유지하고 enabled: true, replicas: 0으로 변경.
+1. 기존 배포 설정을 유지하고 lsfctl delete NAME 실행 (API 미사용 시 enabled: true, replicas: 0).
 2. 관리 Job 전체 종료, state의 jobs가 빈 목록이고 uncertain이 false인지 확인. 미확정 제출이 있으면 먼저 조사.
-3. 기존 항목을 제거하고 새로운 고유 name으로 변경된 설정을 등록. 기존 state는 보존한다.
+3. 새로운 고유 name으로 변경된 설정을 등록 (API 사용 시 새 YAML을 apply). 기존 논리 삭제 항목과 state는 보존한다.
 4. replicas를 목표 수로 설정하고 새 Job의 health/models 및 추론 확인.
 
 이미 설정을 변경해 오류가 발생했다면 이전 설정을 복원한 후 종료한다. desired에서 서비스 항목을 바로 삭제하면 기존 Job은 종료되지 않는다. Recreate/RollingUpdate 및 동일 name의 자동 설정 갱신은 아직 구현되지 않았다.
@@ -437,7 +504,8 @@ Pod 이름과 alias는 실제 값으로 변경하고 필요 시 승인된 인증
 
 | 파일 | 역할 |
 |---|---|
-| lsf-controller-test/desired.yaml | 운영자 정의 목표 설정 |
+| lsf-controller-test/desired.yaml | 목표 설정 |
+| logs/api-server.log | 위 tee 명령 사용 시 API 요청 로그 |
 | lsf-controller-test/state.json | Controller 관리 Job ID, identity, fingerprint, scope, 재시도 상태 |
 | lsf-controller-test/state.lock | 단일 Controller 잠금 |
 | lsf-controller-test/state.gc.json | GC 관찰 기록 |
@@ -489,7 +557,9 @@ csh -x wrapper/run_vllm.sh qwen2.5-0.5b-cpu.yaml -l normal.csh -e cpu.env --subm
 
 현장 사용자 보고 기준 완료: CPU 실제 추론, 수동/자동 배포, Hostgroup, ENV Profile 및 inline ENV, Scale-out, RUN/PEND Scale-in, Backend 동적 등록/제거, Registry GC, Controller 재시작 후 Job 인식, 이전 코드 기준 종료 Job 복구 및 LiteLLM 연동.
 
-추가 검증: 최신 코드 Self-healing 회귀, Scale-in 중 추론/streaming 유지, Router reload 순서, 중복 Controller, GC 정상 파일 보존, YAML 오류 복구, 24시간 안정성, GPU 실환경 및 Router 버전 회귀.
+API MVP 및 API 경유 종료 Job 복구, Controller 재시작 검증은 상단 참조.
+
+추가 검증: Scale-in 중 추론/streaming 유지, Router reload 순서, 중복 Controller, GC 정상 파일 보존, YAML 오류 복구, 24시간 안정성, GPU 실환경 및 Router 버전 회귀.
 
 현재 미구현 또는 보류: 자동 설정 교체/RollingUpdate, 수동 Job 인수, RUN 상태의 비정상 엔진 자동 재기동, 자동 brequeue 정책, Controller Kubernetes 이관, HA, 모니터링 통합, Redis, 메모리 자원 정책, 다중 노드 Ray, 신규 LiteLLM 모델 자동 등록. Router native health는 요청 분산에서 Backend를 제외할 수 있지만 LSF Job 자체를 복구하지 않는다.
 
