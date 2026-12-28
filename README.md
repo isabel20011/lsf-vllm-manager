@@ -4,6 +4,25 @@
 
 > 이 README는 2026-12-24 기준 최신 사용 가이드다. 이전 PoC 문서의 mode-first 명령어, 확장자 생략 방식 및 초기 로그 경로보다 이 문서를 우선한다.
 
+## API 기반 배포 (MVP, 2026-12-28)
+
+[API / CLI 설치 및 Hands-on 가이드](docs/api-mvp.md)
+
+기존 Controller를 그대로 실행하고 별도 터미널에서 동일 desired/state 경로로 API Server를 실행한다. API는 loopback 전용이며 LSFCTL_TOKEN 인증이 필요하다. 자세한 토큰 설정은 위 가이드 참조.
+
+```csh
+python3 -u manager/api_server.py --desired ./lsf-controller-test/desired.yaml --state ./lsf-controller-test/state.json
+```
+
+```csh
+python3 lsfctl apply -f qwen.yaml
+python3 lsfctl get deployments
+python3 lsfctl scale api-qwen-test --replicas 2
+python3 lsfctl delete api-qwen-test
+```
+
+기존 services YAML 형식을 재사용한다. apply는 이름별 upsert, delete는 replicas=0으로 변경하는 논리 삭제다. API 성공은 설정 저장 완료이며 실제 Job 준비 완료가 아니다. Controller는 기존 --apply --watch --registry-dir 옵션으로 실행한다. API 사용 중 desired 직접 수정 금지. 신규 Python 의존성 없음. RollingUpdate 및 launch 설정 변경은 미지원. 실제 HPC 검증 필요.
+
 ## 1. 전체 구조
 
 ```mermaid
