@@ -73,7 +73,7 @@ services:
 | env_profile | ENV Profile 파일명 |
 | retry_seconds | 재제출 최소 간격(초) |
 
-Profile 파일명은 확장자를 포함하여 작성합니다. 이미지도 `settings.csh`의 `image_dir` 아래 SIF 파일명으로 지정합니다. 기존 배포의 image 변경은 새 배포 이름이 필요합니다.
+Profile 파일명은 확장자를 포함하여 작성합니다. 이미지도 `settings.csh`의 `image_dir` 아래 SIF 파일명으로 지정합니다. 기존 배포의 image 변경은 delete 완료 후 동일 이름으로 재배포합니다.
 
 ### 4.2 배포 실행
 
@@ -81,7 +81,7 @@ Profile 파일명은 확장자를 포함하여 작성합니다. 이미지도 `se
 lsfctl apply -f deploy.yaml
 ```
 
-Controller가 배포 설정을 확인하고 LSF Job을 자동으로 제출합니다.
+Controller가 배포 설정을 확인하고 LSF Job을 자동으로 제출합니다. 입력 YAML 이름은 자유롭게 지정할 수 있으며, API Server와 Controller는 별도의 공통 내부 관리 파일(--desired)을 사용합니다.
 
 ## 5. 배포 상태 확인
 
@@ -97,6 +97,7 @@ lsfctl get deployments
 | ENABLED | 자동 관리 활성화 여부 |
 | UNCERTAIN | Job 제출 확인 불확실 여부 |
 | JOB_IDS | LSF Job ID |
+| DELETING | 삭제 진행 여부 |
 
 LSF Job 상태 및 로그를 확인합니다.
 
@@ -132,7 +133,13 @@ lsfctl scale lsf-qwen --replicas 2
 lsfctl scale lsf-qwen --replicas 1
 ```
 
-### 배포 종료
+### 일시 종료 (설정 유지)
+
+```csh
+lsfctl scale lsf-qwen --replicas 0
+```
+
+### 배포 완전 삭제
 
 ```csh
 lsfctl delete lsf-qwen
@@ -148,9 +155,11 @@ lsfctl delete lsf-qwen lsf-muse
 
 지정한 이름이 모두 존재해야 요청이 반영됩니다.
 
-※ 배포 설정은 유지되므로 종료된 Deployment도 조회 목록에 표시됩니다.
+Controller가 Job 종료를 확인하면 내부 desired 및 state 기록을 삭제합니다. 삭제 진행 중에는 DELETING=True로 표시되며 apply/scale은 거부됩니다. UNCERTAIN 상태 또는 Job 상태 확인 실패 시 삭제가 보류됩니다. 기존 로그는 유지됩니다.
 
 ### 재배포
+
+`lsfctl get deployments`에서 삭제 대상이 사라진 후 동일 이름으로 변경된 설정을 적용할 수 있습니다.
 
 ```csh
 lsfctl apply -f deploy.yaml
@@ -163,7 +172,8 @@ lsfctl apply -f deploy.yaml
 | 모델 배포 | `lsfctl apply -f deploy.yaml` |
 | 배포 조회 | `lsfctl get deployments` |
 | Replica 변경 | `lsfctl scale NAME --replicas N` |
-| 배포 종료 | `lsfctl delete NAME` |
+| 일시 종료 | `lsfctl scale NAME --replicas 0` |
+| 배포 완전 삭제 | `lsfctl delete NAME [NAME ...]` |
 | Job 조회 | `bjobs` |
 | PEND 사유 조회 | `bjobs -p JOB_ID` |
 | 로그 조회 | `bpeek -f JOB_ID` |
@@ -173,5 +183,5 @@ lsfctl apply -f deploy.yaml
 - Controller가 관리하는 Job을 bkill로 직접 종료하면 자동으로 재배포될 수 있으므로 lsfctl delete를 사용합니다.
 - GPU 수는 Model Profile의 병렬 처리 설정에 맞게 지정합니다.
 - Profile 내용을 수정해도 기존 실행 중인 엔진에는 자동 반영되지 않습니다.
-- 배포 설정 참조를 변경하는 경우 기존 배포를 종료하고 새로운 배포 이름으로 등록합니다.
+- 배포 설정 참조를 변경하는 경우 기존 배포를 삭제하고 목록에서 사라진 후 동일 이름으로 등록합니다.
 - 신규 모델을 사용자에게 제공하려면 필요한 경우 LiteLLM 모델 등록을 별도로 진행합니다.
