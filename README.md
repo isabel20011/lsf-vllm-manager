@@ -53,7 +53,7 @@ python3 ./lsfctl delete api-qwen-test
 python3 ./lsfctl apply -f api-test.yaml
 ```
 
-각 단계의 Job 상태가 안정된 후 다음 명령을 실행한다. apply는 이름별 upsert, delete는 replicas=0 및 enabled=true로 변경하는 논리 삭제다. API 성공(202)은 설정 저장 완료이며 실제 Job 준비 완료가 아니다. TRACKED는 관리 Job ID 수이며 READY 수가 아니다. bjobs, Controller 로그 및 실제 추론으로 확인한다. API 사용 중 desired 직접 수정 금지. YAML 주석/서식은 유지되지 않는다. 신규 Python 의존성 없음. RollingUpdate 및 launch 설정 참조/inline env 변경은 미지원이며 동일 파일명 내부 변경은 감지하지 않는다.
+각 단계의 Job 상태가 안정된 후 다음 명령을 실행한다. apply는 이름별 upsert, delete는 replicas=0, enabled=true 및 내부 deleting=true를 기록하고 Controller가 종료 확인 후 desired/state 항목을 삭제한다. 일시 종료는 scale --replicas 0을 사용한다. API 성공(202)은 설정 저장 완료이며 실제 Job 준비 완료가 아니다. TRACKED는 관리 Job ID 수이며 READY 수가 아니다. bjobs, Controller 로그 및 실제 추론으로 확인한다. API 사용 중 desired 직접 수정 금지. YAML 주석/서식은 유지되지 않는다. 신규 Python 의존성 없음. RollingUpdate 및 launch 설정 참조/inline env 변경은 미지원이며 동일 파일명 내부 변경은 감지하지 않는다.
 
 ### API 장애 확인
 
@@ -473,10 +473,10 @@ replicas, enabled, 재시도 및 유예 시간은 반복 실행 중 변경 가�
 
 1. 기존 배포 설정을 유지하고 lsfctl delete NAME 실행 (API 미사용 시 enabled: true, replicas: 0).
 2. 관리 Job 전체 종료, state의 jobs가 빈 목록이고 uncertain이 false인지 확인. 미확정 제출이 있으면 먼저 조사.
-3. 새로운 고유 name으로 변경된 설정을 등록 (API 사용 시 새 YAML을 apply). 기존 논리 삭제 항목과 state는 보존한다.
+3. API 사용 시 get deployments에서 삭제 대상이 사라진 후 동일 name으로 변경된 YAML을 apply한다. API 미사용 시 0으로 축소하는 것만으로는 기록이 삭제되지 않는다.
 4. replicas를 목표 수로 설정하고 새 Job의 health/models 및 추론 확인.
 
-이미 설정을 변경해 오류가 발생했다면 이전 설정을 복원한 후 종료한다. desired에서 서비스 항목을 바로 삭제하면 기존 Job은 종료되지 않는다. Recreate/RollingUpdate 및 동일 name의 자동 설정 갱신은 아직 구현되지 않았다.
+이미 설정을 변경해 오류가 발생했다면 이전 설정을 복원한 후 종료한다. desired에서 서비스 항목을 바로 삭제하면 기존 Job은 종료되지 않는다. RollingUpdate 및 실행 중 동일 name의 자동 설정 갱신은 아직 구현되지 않았다. delete 완료 후 이름 재사용은 지원한다.
 
 ## 7. LiteLLM 연동
 
@@ -576,3 +576,7 @@ API MVP 및 API 경유 종료 Job 복구, Controller 재시작 검증은 상단 
 - [Wrapper 초기 PoC 기록](wrapper/README.md) — 구버전 사용법 포함, 루트 README 우선.
 
 공개 저장소에는 실제 사내 경로, IP, 인증정보, settings.csh, 로컬 manifest, desired/state, Registry, 로그, 가중치 및 SIF를 커밋하지 않는다. 이 가이드는 저장소 코드와 현장 보고를 바탕으로 작성했으며 모든 예시 명령의 실제 HPC 재실행을 의미하지 않는다.
+
+### 삭제 기능 변경 검증 안내
+
+기존 논리 삭제 테스트 결과는 이전 버전 기준이다. 신규 완전 삭제는 실제 LSF 환경에서 별도 검증해야 한다. Controller와 API Server를 함께 업데이트하고 동일 --desired/--state 경로 및 --registry-dir 옵션을 사용한다. 삭제 중 uncertain 또는 상태 조회 오류가 있으면 기록을 유지한다. Job 로그는 유지하며 Registry는 기존 GC 정책을 따른다. 사용자 apply 입력 YAML 파일명은 자유롭고 내부 --desired 파일과 구분한다.
