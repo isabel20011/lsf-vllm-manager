@@ -2,6 +2,7 @@
 Only tracks jobs submitted by this controller. Optional managed scale-in.
 """
 import argparse
+from contextlib import contextmanager
 import base64
 import hashlib
 import fcntl
@@ -42,6 +43,32 @@ def save(path, state):
         f.flush()
         os.fsync(f.fileno())
     tmp.replace(path)
+
+@contextmanager
+def desired_lock(path):
+    # Stable lock inode, shared by API mutations and controller finalization.
+    with Path(str(path.resolve()) + ".mutation.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def finalize_delete(s, state, state_path, desired_path):
+    name = s["name"]
+    with desired_lock(desired_path):
+        rows = validate(load_desired(desired_path))
+        current = next((row for row in rows if row["name"] == name), None)
+        entry = state.get(name)
+        if current is None or not current.get("deleting") or current["replicas"] != 0:
+            return
+        if entry is None or entry["jobs"] or entry["uncertain"]:
+            return
+        # State first: a crash before desired replacement leaves a zero-replica
+        # deletion marker, which the next cycle can safely finalize again.
+        state.pop(name)
+        save(state_path, state)
+        save(desired_path, {"services": [row for row in rows if row["name"] != name]})
+        LOG.info("DELETED service=%s", name)
+
 
 def run(args):
     return subprocess.check_output(args, text=True, stderr=subprocess.STDOUT, timeout=60)
@@ -159,6 +186,10 @@ def validate(config):
             s.setdefault(key, default)
             if type(s[key]) is not int or not lo <= s[key] <= hi:
                 raise ValueError("Invalid " + key)
+        if type(s.get("deleting", False)) is not bool:
+            raise ValueError("Invalid deleting")
+        if s.get("deleting") and (s["replicas"] != 0 or s["enabled"] is not True):
+            raise ValueError("Deletion requires zero replicas and enabled=true")
         if type(s["enabled"]) is not bool:
             raise ValueError("Invalid enabled")
         if s["mode"] == "gpu" and (type(s.get("gpu_count")) is not int or not 1 <= s["gpu_count"] <= 8):
@@ -179,7 +210,7 @@ def validate_state(state):
         if type(entry.get("last")) not in (int, float):
             raise ValueError("Invalid state timestamp: " + name)
 
-def reconcile(config, state, path, wrapper, apply, registry=None):
+def reconcile(config, state, path, wrapper, apply, registry=None, desired_path=None):
     for s in config:
         name = s["name"]
         identity = [s["mode"], s["profile"], s.get("gpu_count")]
@@ -247,6 +278,10 @@ def reconcile(config, state, path, wrapper, apply, registry=None):
             continue
         if registry is not None:
             scale_in(s, entry, statuses, registry, apply, path, state)
+        if s.get("deleting"):
+            if not active and apply and desired_path is not None:
+                finalize_delete(s, state, path, desired_path)
+            continue
         if len(active) >= s["replicas"]:
             LOG.info("SKIP service=%s reason=replicas_satisfied", name)
             continue
@@ -306,7 +341,7 @@ def main():
                 config = validate(load_desired(a.desired))
                 state = json.loads(a.state.read_text()) if a.state.exists() else {}
                 validate_state(state)
-                reconcile(config, state, a.state, a.wrapper.resolve(), a.apply, a.registry_dir)
+                reconcile(config, state, a.state, a.wrapper.resolve(), a.apply, a.registry_dir, a.desired)
                 if a.registry_dir is not None and a.apply and time.time() - last_gc >= 300:
                     collect(a.registry_dir, a.state.with_suffix(".gc.json"), status)
                     last_gc = time.time()
