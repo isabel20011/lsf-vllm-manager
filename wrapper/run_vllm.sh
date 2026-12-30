@@ -1,8 +1,8 @@
 #!/bin/csh -f
-# Usage: csh run_vllm.csh MODEL_FILE [-m cpu|gpu|mock] [-g GPU_COUNT] [-l LSF_PROFILE] [-e ENV_PROFILE] [--submit-only]
+# Usage: csh run_vllm.csh MODEL_FILE [-m cpu|gpu|mock] [-g GPU_COUNT] [-l LSF_PROFILE] [-e ENV_PROFILE] [-i IMAGE.sif] [--submit-only]
 if ($#argv == 1) then
     if ("$argv[1]" == "--help" || "$argv[1]" == "-h") then
-        echo "Usage: csh run_vllm.csh MODEL_FILE [-m cpu|gpu|mock] [-g GPU_COUNT] [-l LSF_PROFILE] [-e ENV_PROFILE] [--submit-only]"
+        echo "Usage: csh run_vllm.csh MODEL_FILE [-m cpu|gpu|mock] [-g GPU_COUNT] [-l LSF_PROFILE] [-e ENV_PROFILE] [-i IMAGE.sif] [--submit-only]"
         echo "Default mode: cpu. GPU requires -m gpu -g GPU_COUNT."
         exit 0
     endif
@@ -27,7 +27,7 @@ if ($#argv == 1) then
 endif
 if ($list_profiles == 1) then
     echo ""
-    echo "Usage: csh run_vllm.csh MODEL_FILE [-m cpu|gpu|mock] [-g GPU_COUNT] [-l LSF_PROFILE] [-e ENV_PROFILE] [--submit-only]"
+    echo "Usage: csh run_vllm.csh MODEL_FILE [-m cpu|gpu|mock] [-g GPU_COUNT] [-l LSF_PROFILE] [-e ENV_PROFILE] [-i IMAGE.sif] [--submit-only]"
     echo "Default mode: cpu. Enter complete filenames including extensions."
     echo ""
     echo "------------------------------------------------------------"
@@ -76,7 +76,7 @@ if ($list_profiles == 1) then
     exit 0
 endif
 if ($#argv < 1) then
-    echo "ERROR: Usage: csh run_vllm.csh MODEL_FILE [-m cpu|gpu|mock] [-g GPU_COUNT] [-l LSF_PROFILE] [-e ENV_PROFILE] [--submit-only]"
+    echo "ERROR: Usage: csh run_vllm.csh MODEL_FILE [-m cpu|gpu|mock] [-g GPU_COUNT] [-l LSF_PROFILE] [-e ENV_PROFILE] [-i IMAGE.sif] [--submit-only]"
     exit 2
 endif
 set submit_only = 0
@@ -92,6 +92,7 @@ set profile = "$argv[1]"
 set lsf_profile = ""
 set env_profile = ""
 set inline_env = "-"
+set image_override = ""
 set gpu_args = ()
 set gpu_count = ""
 shift argv
@@ -109,6 +110,11 @@ while ($#argv > 0)
             breaksw
         case -e:
             set env_profile = "$argv[2]"
+            breaksw
+        case -i:
+            set image_override = "$argv[2]"
+            echo "$image_override" | grep -Ex '[A-Za-z0-9][A-Za-z0-9_.-]*\.sif' > /dev/null
+            if ($status != 0) exit 2
             breaksw
         case --env-json-b64:
             set inline_env = "$argv[2]"
@@ -150,14 +156,16 @@ if (! $?model_dir || ! $?image_dir || ! $?cpu_image || ! $?gpu_image || ! $?mock
     echo "ERROR: Update settings.csh using settings.example.csh (model_dir, image_dir, cpu_image, gpu_image, mock_image)."
     exit 2
 endif
-if ("$mode" == "cpu") then
+if ("$image_override" != "") then
+    set image = "$image_dir/$image_override"
+else if ("$mode" == "cpu") then
     set image = "$image_dir/$cpu_image"
 else if ("$mode" == "gpu") then
     set image = "$image_dir/$gpu_image"
 else
     set image = "$image_dir/$mock_image"
 endif
-if (! -r "$image") then
+if (! -f "$image" || ! -r "$image") then
     echo "ERROR: Image not readable: $image"
     exit 2
 endif
@@ -202,6 +210,7 @@ if ("$hostgroup" != "") then
     if ($status != 0) exit 2
     set host_args = ( -m "$hostgroup" )
 endif
+echo "VLLM_IMAGE=$image"
 echo "LSF_HOSTGROUP=$hostgroup"
 echo "`date '+%Y-%m-%dT%H:%M:%S%z'` LSF_RESOURCE_REQUEST queue=$queue slots=$slots $resource_req"
 mkdir -p "$shared_root/logs" "$shared_root/registry"
