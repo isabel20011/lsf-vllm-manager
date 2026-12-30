@@ -136,6 +136,9 @@ def validate(config):
         for key in ("lsf_profile", "env_profile"):
             if s.get(key) is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", s[key]):
                 raise ValueError("Invalid " + key)
+        image = s.get("image")
+        if image is not None and (not isinstance(image, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.sif", image)):
+            raise ValueError("Invalid image: use a SIF filename")
         env = s.get("env", [])
         if not isinstance(env, list):
             raise ValueError("env must be a list")
@@ -185,6 +188,8 @@ def reconcile(config, state, path, wrapper, apply, registry=None):
             LOG.error("IDENTITY CHANGED; use new service name: %s", name)
             continue
         launch = {"lsf_profile": s.get("lsf_profile"), "env_profile": s.get("env_profile"), "env": sorted(s.get("env", []), key=lambda x: x["name"])}
+        if s.get("image") is not None:
+            launch["image"] = s["image"]
         fingerprint = hashlib.sha256(json.dumps(launch, sort_keys=True).encode()).hexdigest()
         if entry.get("launch_fingerprint", fingerprint) != fingerprint or ("launch_fingerprint" not in entry and (entry["jobs"] or entry["uncertain"]) and any(launch.values())):
             LOG.error("LAUNCH CONFIG CHANGED; use new service name after retiring old jobs: %s", name)
@@ -261,7 +266,7 @@ def reconcile(config, state, path, wrapper, apply, registry=None):
         args = ["csh", str(wrapper), s["profile"], "-m", s["mode"]]
         if s["mode"] == "gpu":
             args += ["-g", str(s["gpu_count"])]
-        for key, flag in (("lsf_profile", "-l"), ("env_profile", "-e")):
+        for key, flag in (("lsf_profile", "-l"), ("env_profile", "-e"), ("image", "-i")):
             if s.get(key):
                 args += [flag, s[key]]
         if s.get("env"):
