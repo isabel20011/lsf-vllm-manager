@@ -13,7 +13,7 @@ import yaml
 from reconcile import validate, validate_state, load_desired, save
 
 FIELDS = {"name", "profile", "mode", "gpu_count", "replicas", "enabled",
-          "lsf_profile", "env_profile", "env", "retry_seconds", "max_submissions",
+          "lsf_profile", "env_profile", "env", "image", "retry_seconds", "max_submissions",
           "submission_window_seconds", "missing_confirmations", "scale_in_grace_seconds"}
 LIMIT = 1024 * 1024
 
@@ -35,7 +35,7 @@ def normalized(rows):
 def launch_key(s):
     return [s["mode"], s["profile"], s.get("gpu_count"),
             s.get("lsf_profile"), s.get("env_profile"),
-            sorted(s.get("env", []), key=lambda x: x["name"])]
+            sorted(s.get("env", []), key=lambda x: x["name"]), s.get("image")]
 
 
 class Conflict(ValueError):
@@ -74,12 +74,24 @@ class Store:
                 if entry:
                     launch = {"lsf_profile": s.get("lsf_profile"), "env_profile": s.get("env_profile"),
                               "env": sorted(s.get("env", []), key=lambda x: x["name"])}
+                    if s.get("image") is not None:
+                        launch["image"] = s["image"]
                     fp = hashlib.sha256(json.dumps(launch, sort_keys=True).encode()).hexdigest()
                     if entry["identity"] != launch_key(s)[:3] or entry.get("launch_fingerprint", fp) != fp or (
                         "launch_fingerprint" not in entry and (entry["jobs"] or entry["uncertain"]) and any(launch.values())):
                         raise Conflict("Existing controller state is incompatible; inspect state first")
                 by_name[n] = s
             affected = [s["name"] for s in incoming]
+        elif action == "delete_many":
+            names = body["names"]
+            if not isinstance(names, list) or not names or any(not isinstance(n, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", n) for n in names):
+                raise ValueError("Invalid deployment names")
+            affected = list(dict.fromkeys(names))
+            if any(n not in by_name for n in affected):
+                raise KeyError("Unknown deployment")
+            for n in affected:
+                by_name[n]["replicas"] = 0
+                by_name[n]["enabled"] = True
         else:
             if name not in by_name:
                 raise KeyError(name)
@@ -118,6 +130,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, self.server.store.list())
             if self.command == "POST" and path == "/api/v1/apply":
                 action, name = "apply", None
+            elif self.command == "POST" and path == "/api/v1/delete":
+                action, name = "delete_many", None
             else:
                 match = re.fullmatch(r"/api/v1/deployments/([A-Za-z0-9][A-Za-z0-9_.-]*)(/scale)?", path)
                 if not match:
@@ -135,7 +149,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not 0 < length <= LIMIT:
                     raise ValueError("Invalid request size")
                 body = json.loads(self.rfile.read(length))
-                if not isinstance(body, dict) or set(body) != ({"services"} if action == "apply" else {"replicas"}):
+                if not isinstance(body, dict) or set(body) != ({"services"} if action == "apply" else {"names"} if action == "delete_many" else {"replicas"}):
                     raise ValueError("Invalid request body")
             return self.reply(202, self.server.store.change(action, body, name))
         except Conflict as exc:
