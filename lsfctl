@@ -21,7 +21,7 @@ def main():
     scale = sub.add_parser("scale")
     scale.add_argument("name")
     scale.add_argument("--replicas", required=True, type=int)
-    delete = sub.add_parser("delete", help="Stop managed jobs; retain deployment record")
+    delete = sub.add_parser("delete", help="Stop managed jobs and remove deployment record asynchronously")
     delete.add_argument("name", nargs="+")
     a = p.parse_args()
     token = os.environ.get("LSFCTL_TOKEN", "")
@@ -52,11 +52,11 @@ def main():
     with build_opener(ProxyHandler({})).open(request, timeout=20) as response:
         data = json.load(response)
     if a.command == "get":
-        print("NAME\tDESIRED\tTRACKED\tENABLED\tUNCERTAIN\tJOB_IDS")
+        print("NAME\tDESIRED\tTRACKED\tENABLED\tUNCERTAIN\tJOB_IDS\tDELETING")
         for row in data:
             s = row["spec"]
             print(s["name"], s["replicas"], len(row["tracked_jobs"]), s["enabled"],
-                  row["uncertain"], ",".join(row["tracked_jobs"]) or "-", sep="\t")
+                  row["uncertain"], ",".join(row["tracked_jobs"]) or "-", s.get("deleting", False), sep="\t")
     else:
         print(json.dumps(data, ensure_ascii=False))
 
