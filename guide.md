@@ -50,6 +50,7 @@ LSF Profile과 ENV Profile은 필요에 따라 지정합니다.
 services:
   - name: lsf-qwen
     profile: qwen.yaml
+    image: vllm-0.33.0.sif
     mode: gpu
     gpu_count: 4
     replicas: 1
@@ -63,6 +64,7 @@ services:
 |---|---|
 | name | 배포 식별 이름 (중복 불가) |
 | profile | Model Profile 파일명 |
+| image | SIF 이미지 파일명 (생략 시 기존 모드별 기본 이미지) |
 | mode | 실행 모드 (gpu 또는 cpu) |
 | gpu_count | 엔진 1개당 할당할 GPU 수 |
 | replicas | 배포할 엔진 수 |
@@ -71,7 +73,7 @@ services:
 | env_profile | ENV Profile 파일명 |
 | retry_seconds | 재제출 최소 간격(초) |
 
-Profile 파일명은 확장자를 포함하여 작성합니다.
+Profile 파일명은 확장자를 포함하여 작성합니다. 이미지도 `settings.csh`의 `image_dir` 아래 SIF 파일명으로 지정합니다. 기존 배포의 image 변경은 새 배포 이름이 필요합니다.
 
 ### 4.2 배포 실행
 
@@ -137,6 +139,14 @@ lsfctl delete lsf-qwen
 ```
 
 목표 Replica가 0으로 변경되며 관리 중인 Job이 종료됩니다.
+
+여러 배포를 동시에 종료할 수 있습니다.
+
+```csh
+lsfctl delete lsf-qwen lsf-muse
+```
+
+지정한 이름이 모두 존재해야 요청이 반영됩니다.
 
 ※ 배포 설정은 유지되므로 종료된 Deployment도 조회 목록에 표시됩니다.
 
