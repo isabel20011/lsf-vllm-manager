@@ -10,10 +10,10 @@ import re
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import yaml
-from reconcile import validate, validate_state, load_desired, save
+from reconcile import validate, validate_state, load_desired, save, desired_lock
 
 FIELDS = {"name", "profile", "mode", "gpu_count", "replicas", "enabled",
-          "lsf_profile", "env_profile", "env", "image", "retry_seconds", "max_submissions",
+          "lsf_profile", "env_profile", "env", "image", "deleting", "retry_seconds", "max_submissions",
           "submission_window_seconds", "missing_confirmations", "scale_in_grace_seconds"}
 LIMIT = 1024 * 1024
 
@@ -60,14 +60,22 @@ class Store:
                 for s in rows]
 
     def change(self, action, body, name=None):
+        with desired_lock(self.desired):
+            return self._change(action, body, name)
+
+    def _change(self, action, body, name=None):
         rows, state = self.read()
         by_name = {s["name"]: s for s in rows}
         if action == "apply":
             incoming = normalized(body["services"])
             for s in incoming:
                 n = s["name"]
+                if "deleting" in s:
+                    raise ValueError("deleting is internal")
+                if by_name.get(n, {}).get("deleting"):
+                    raise Conflict("Deployment is deleting; wait until it disappears")
                 if n in by_name and launch_key(by_name[n]) != launch_key(s):
-                    raise Conflict("Launch configuration is immutable; use a new service name")
+                    raise Conflict("Launch configuration is immutable; delete and wait before reapplying")
                 if n not in by_name and n in state:
                     raise Conflict("Name exists in historical controller state; use a new name")
                 entry = state.get(n)
@@ -92,10 +100,15 @@ class Store:
             for n in affected:
                 by_name[n]["replicas"] = 0
                 by_name[n]["enabled"] = True
+                by_name[n]["deleting"] = True
         else:
             if name not in by_name:
                 raise KeyError(name)
             s = by_name[name]
+            if action == "scale" and s.get("deleting"):
+                raise Conflict("Deployment is deleting; wait until it disappears")
+            if action == "delete":
+                s["deleting"] = True
             s["replicas"] = 0 if action == "delete" else body["replicas"]
             s["enabled"] = True
             affected = [name]
