@@ -22,7 +22,7 @@ def main():
     scale.add_argument("name")
     scale.add_argument("--replicas", required=True, type=int)
     delete = sub.add_parser("delete", help="Stop managed jobs; retain deployment record")
-    delete.add_argument("name")
+    delete.add_argument("name", nargs="+")
     a = p.parse_args()
     token = os.environ.get("LSFCTL_TOKEN", "")
     endpoint = os.environ.get("LSFCTL_ENDPOINT", "http://127.0.0.1:18080").rstrip("/")
@@ -41,7 +41,11 @@ def main():
         method, path = "PATCH", path + "/" + quote(a.name, safe="") + "/scale"
         body = {"replicas": a.replicas}
     elif a.command == "delete":
-        method, path = "DELETE", path + "/" + quote(a.name, safe="")
+        if len(a.name) == 1:
+            method, path = "DELETE", path + "/" + quote(a.name[0], safe="")
+        else:
+            method, path = "POST", "/api/v1/delete"
+            body = {"names": a.name}
     request = Request(endpoint + path, method=method,
                       data=json.dumps(body).encode() if body is not None else None,
                       headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
