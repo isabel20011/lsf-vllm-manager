@@ -43,10 +43,11 @@ def probe(path):
             return []
     with OPENER.open(base + "/v1/models", timeout=3) as res:
         ids = [m["id"] for m in json.load(res)["data"]]
-    # Initial scope: single advertised chat model per job.
-    if len(ids) != 1 or not isinstance(ids[0], str) or not ids[0] or "," in ids[0]:
-        raise ValueError("Expected one chat model ID without commas")
-    return [(base, ids[0])]
+    # Register each advertised chat model ID against the same engine URL.
+    if not ids or any(not isinstance(model_id, str) or not model_id.strip()
+                      or "," in model_id for model_id in ids):
+        raise ValueError("Expected non-empty chat model IDs without commas")
+    return [(base, model_id) for model_id in sorted(set(ids))]
 
 def safe_probe(path):
     try:
