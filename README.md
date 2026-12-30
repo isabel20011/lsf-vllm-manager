@@ -2,20 +2,31 @@
 
 기존 K3s 추론 서비스와 LSF 기반 vLLM 서비스를 병행 운영하기 위한 배포·상태 관리·서비스 탐색 도구다. 기존 Singularity SIF, 모델 가중치, Model Profile 및 LiteLLM을 재사용한다.
 
-> 이 README는 2026-12-28 기준 최신 사용 가이드다. 이전 PoC 문서의 mode-first 명령어, 확장자 생략 방식 및 초기 로그 경로보다 이 문서를 우선한다.
+> 2026-12-30 기준 저장소 아키텍처 및 기술 설명. 실제 배포·운영 절차는 [guide.md](guide.md)를 우선 참고한다. 이전 PoC의 mode-first 명령어 및 확장자 생략 방식은 사용하지 않는다.
+
+## 현재 구현 범위
+
+| 기능 | 상태 |
+|---|---|
+| LSF CPU/GPU Job 제출, Profile 및 SIF 선택 | 구현 |
+| API/CLI 배포, 조회, Scale-in/out, 종료 Job 복구 | 구현, 기존 CPU 현장 검증 |
+| 완전 삭제 및 복수 배포 삭제 | 구현, 최신 코드 현장 검증 필요 |
+| test/hpc Router + Manager 병행 배포 | manifest 제공 |
+| 엔진당 복수 모델 ID 등록 | 구현, 실제 추론 검증 필요 |
+| Controller/API K3s 이관, Prometheus 통합, RollingUpdate | 미구현 또는 보류 |
 
 ## API 기반 배포 (MVP, 2026-12-28)
 
 [API / CLI 상세 가이드](docs/api-mvp.md)
 
-기본 API Lifecycle 현장 검증 완료. 기존 Controller를 6.2의 --apply --watch --registry-dir 옵션으로 실행하고 동일 desired/state 경로를 사용한다.
+기존 API Lifecycle 현장 검증 완료 (완전 삭제 변경 이전 기준). 기존 Controller를 6.2의 --apply --watch --registry-dir 옵션으로 실행하고 동일 desired/state 경로를 사용한다.
 
 ### API Server 실행
 
 프로젝트 루트의 별도 터미널에서:
 
 ```csh
-setenv LSFCTL_TOKEN `python3 -c 'import secrets; print(secrets.token_hex(32))'`
+source lsfctl.env
 python3 -u manager/api_server.py --desired ./lsf-controller-test/desired.yaml --state ./lsf-controller-test/state.json --port 18999 |& tee -a logs/api-server.log
 ```
 
@@ -23,12 +34,21 @@ python3 -u manager/api_server.py --desired ./lsf-controller-test/desired.yaml --
 
 ### CLI 사용
 
-동일 호스트의 별도 터미널에서 동일 토큰 설정:
+최초 설정 시 `python3 -c 'import secrets; print(secrets.token_hex(32))'`로 토큰을 생성하고 다음과 같이 로컬 lsfctl.env를 작성한다. API와 CLI에서 동일 파일을 source한다. 기존 토큰은 재사용한다.
 
 ```csh
+setenv LSF_VLLM_MANAGER /PATH/TO/lsf-vllm-manager
+set path = ( $LSF_VLLM_MANAGER $path )
 setenv LSFCTL_ENDPOINT http://127.0.0.1:18999
 setenv LSFCTL_TOKEN "REPLACE_WITH_SAME_TOKEN"
-python3 ./lsfctl get deployments
+```
+
+```csh
+chmod 600 lsfctl.env
+chmod +x lsfctl
+source lsfctl.env
+rehash
+lsfctl get deployments
 ```
 
 api-test.yaml 예시 (실제 Profile 파일명 사용):
@@ -50,6 +70,8 @@ python3 ./lsfctl get deployments
 python3 ./lsfctl scale api-qwen-test --replicas 2
 python3 ./lsfctl scale api-qwen-test --replicas 1
 python3 ./lsfctl delete api-qwen-test
+# get deployments에서 삭제 대상이 사라진 후 재배포
+python3 ./lsfctl get deployments
 python3 ./lsfctl apply -f api-test.yaml
 ```
 
@@ -92,8 +114,10 @@ flowchart TD
     U[사용자] --> GW[GW / vLLM Proxy]
     GW --> L[기존 LiteLLM]
     L --> K[기존 K3s vLLM]
-    L --> R[K3s OSS Router]
-    R --> V[LSF vLLM Jobs]
+    L --> RT[test Router]
+    L --> RH[hpc Router]
+    RT --> V[LSF vLLM Jobs]
+    RH --> V
     CLI[lsfctl] --> API[API Server]
     API --> D[desired.yaml]
     D --> C[Controller: reconcile.py]
@@ -105,11 +129,18 @@ flowchart TD
     E --> N[NFS Registry]
     C -->|drain marker / GC| N
     C -->|bjobs / bkill| B
-    N --> M[Discovery Manager: watch.py]
-    B -->|Job 상태 조회| M
-    V -->|health / models| M
-    M --> J[backends.json]
-    J --> R
+    subgraph TEST[test Namespace / Router Pod]
+      MT[Discovery Manager] --> JT[backends.json / emptyDir] --> RT
+    end
+    subgraph HPC[hpc Namespace / Router Pod]
+      MH[Discovery Manager] --> JH[backends.json / emptyDir] --> RH
+    end
+    N --> MT
+    N --> MH
+    B -->|Job 상태 조회| MT
+    B -->|Job 상태 조회| MH
+    V -->|health / models| MT
+    V -->|health / models| MH
 ```
 
 | 구성 요소 | 실행 위치 | 역할 |
@@ -122,7 +153,7 @@ flowchart TD
 | OSS Router | K3s | Backend 동적 로딩 및 요청 분산 |
 | LiteLLM | 기존 K3s | 기존 API 진입점과 모델 alias 유지 |
 
-Controller와 Discovery Manager는 서로 다른 프로세스다. Controller가 중지되어도 이미 제출된 Job은 유지되며 Discovery Manager가 살아 있다면 정상 Backend 탐색은 계속된다. Controller는 추론 요청 경로에 포함되지 않는다.
+Controller와 Discovery Manager는 서로 다른 프로세스다. Controller가 중지되어도 이미 제출된 Job은 유지되며 Discovery Manager가 살아 있다면 정상 Backend 탐색은 계속된다. Controller는 추론 요청 경로에 포함되지 않는다. 위 그림의 두 Router는 연결 가능한 Endpoint를 나타내며 LiteLLM이 반드시 양쪽에 동시에 요청을 분산한다는 의미는 아니다. API/Controller는 현재 제출 서버에서 실행하며 Router의 Namespace에 종속되지 않는다.
 
 ## 2. 사전 준비 및 소스 반입
 
@@ -213,7 +244,15 @@ max-num-batched-tokens: 1024
 enforce-eager: true
 ```
 
-CPU용 SIF 기준의 테스트 예시다. GPU 모델은 해당 모델과 GPU 자원에 맞는 기존 YAML을 사용한다. 모델 경로와 심볼릭 링크 대상은 컨테이너 내부에서도 접근 가능해야 한다. Profile 파일명, Controller 서비스명, 실제 API 모델 ID는 서로 달라도 된다. Router는 /v1/models에서 반환된 실제 ID를 사용한다.
+CPU용 SIF 기준의 테스트 예시다. GPU 모델은 해당 모델과 GPU 자원에 맞는 기존 YAML을 사용한다. 모델 경로와 심볼릭 링크 대상은 컨테이너 내부에서도 접근 가능해야 한다. Profile 파일명, Controller 서비스명, 실제 API 모델 ID는 서로 달라도 된다. Router는 /v1/models에서 반환된 실제 ID를 사용한다. 복수 served-model-name도 지원한다.
+
+```yaml
+served-model-name:
+  - flash
+  - qwen4
+```
+
+위 이름은 동일 엔진의 별칭 예시이며 서로 다른 모델 가중치를 동시에 로딩하는 설정은 아니다.
 
 ### 3.3 LSF Profile (선택)
 
@@ -270,7 +309,7 @@ csh wrapper/run_vllm.csh qwen2.5-0.5b-cpu.yaml
 csh wrapper/run_vllm.csh qwen2.5-0.5b-cpu.yaml -l normal.csh -e cpu.env
 
 # GPU (파일명과 GPU 수는 예시)
-csh wrapper/run_vllm.csh gpu-model.yaml -m gpu -g 4 -l normal.csh -e gpu.env
+csh wrapper/run_vllm.csh gpu-model.yaml -m gpu -g 4 -l normal.csh -e gpu.env -i vllm-0.33.0.sif
 
 # 제출만 하고 반환
 csh wrapper/run_vllm.csh qwen2.5-0.5b-cpu.yaml -e cpu.env --submit-only
@@ -285,6 +324,7 @@ run_vllm.sh도 동일 인자 형식을 지원한다. Model Profile은 첫 번째
 | -g N | GPU 모드 필수 GPU 수 |
 | -l FILE | LSF Profile 파일명 |
 | -e FILE | ENV Profile 파일명 |
+| -i IMAGE.sif | image_dir 아래 SIF 파일명, 생략 시 모드별 기본 이미지 |
 | --submit-only | Job ID 출력 후 종료. 마지막 인자로 지정 |
 
 GPU 수는 Model Profile의 TP/PP/DP, 모델 크기 및 GPU 메모리와 일치하도록 운영자가 결정한다. 자동 계산하지 않는다. Mock은 인프라 확인용이며 실제 추론이나 Router 등록을 지원하지 않는다.
@@ -307,6 +347,13 @@ JOB_ID 등 대문자 자리표시자는 실제 값으로 교체한다. RUN 및 R
 수동 Job 종료: bkill JOB_ID. Controller가 관리하는 Job은 직접 종료하면 자동 재배포될 수 있으므로 정상적인 축소에는 lsfctl scale/delete를 사용한다 (API 미사용 시 desired.yaml).
 
 ## 5. Router 및 Discovery Manager 구성 (K3s)
+
+| 배포 파일 | Namespace | 저장소 Router 이미지 |
+|---|---|---|
+| deploy/lsf-router-test.yaml | test | 기존 0.1.9 개발 이미지 |
+| deploy/lsf-router-hpc.yaml | hpc | v0.1.14 |
+
+각 YAML은 Service와 Deployment를 함께 정의한다. Deployment는 replicas 1, Recreate 전략이며 Router와 Manager는 동일 Pod의 별도 컨테이너다. init-config가 초기 JSON을 생성하고 Manager는 emptyDir에 설정을 기록하며 Router는 읽기 전용으로 마운트한다. watch.py는 Namespace별 ConfigMap lsf-manager-code로 관리한다. 두 Namespace의 Deployment/Service 이름과 포트가 같아도 충돌하지 않는다. 동일 Registry를 읽는 경우 동일 엔진을 발견하므로 LSF 조회 및 Health Check 부하는 증가하고 추론 자원은 공유한다.
 
 기존 배포가 정상 동작한다면 재설치하지 않고 로컬 설정을 유지한다. 신규 테스트 환경은 deploy/lsf-router-test.yaml을 복사하여 사용한다.
 
@@ -356,9 +403,36 @@ args:
 
 버전별 API 및 회귀 검증은 별도로 수행한다. /v1/messages는 Router와 실제 Backend 양쪽 지원이 필요하다.
 
+### HPC 환경 추가 배포
+
+기존 test Deployment는 유지한다. hpc가 없으면 먼저 생성한다.
+
+```bash
+kubectl create namespace hpc
+```
+
+deploy/lsf-router-hpc.yaml의 REPLACE_NODE, REPLACE_PYTHON_IMAGE, REPLACE_LSF_ROOT, REPLACE_EXECUTION_CIDRS, REPLACE_PROJECT_ROOT 및 사내 이미지 경로를 설정한다. HPC manifest는 프로젝트 루트를 /registry에 마운트하고 REGISTRY_DIR=/registry/registry를 사용한다. NetworkPolicy, LSF Client 및 NFS 접근 권한을 확인한다.
+
+```bash
+kubectl create configmap lsf-manager-code --from-file=watch.py=manager/watch.py -n hpc --dry-run=client -o yaml | kubectl apply -f -
+kubectl apply -f deploy/lsf-router-hpc.yaml
+kubectl rollout status deployment/lsf-vllm-router -n hpc
+kubectl logs -n hpc deploy/lsf-vllm-router -c manager --tail=100
+kubectl exec -n hpc deploy/lsf-vllm-router -c manager -- cat /config/backends.json
+```
+
+watch.py 갱신 시 대상 Namespace의 ConfigMap을 다시 적용하고 다음 명령을 실행한다.
+
+```bash
+kubectl rollout restart deployment/lsf-vllm-router -n hpc
+kubectl rollout status deployment/lsf-vllm-router -n hpc
+```
+
+test도 갱신하려면 별도로 수행한다. API/Controller/LSF Job 재시작은 필요 없다. 단일 replica의 Router 재시작은 추론 중단을 유발할 수 있다.
+
 ### Discovery 동작
 
-Manager는 기본 5초 대기 간격으로 Registry를 검사한다. drain marker, LSF RUN 여부, 실행 Host/IP, 허용 CIDR, Port(9610~19609), /health 및 /v1/models를 검증한다. 단일 chat 모델 ID를 반환하는 정상 Job만 등록한다. 검증 실패 Job은 제외하며 모든 Backend가 사라지면 sentinel을 게시한다. Router는 backends.json을 동적으로 로딩한다. Controller와 무관하게 수동 Job도 조건 충족 시 탐색할 수 있다.
+Manager는 기본 5초 대기 간격으로 Registry를 검사한다. drain marker, LSF RUN 여부, 실행 Host/IP, 허용 CIDR, Port(9610~19609), /health 및 /v1/models를 검증한다. 정상 Job의 /v1/models에 포함된 모든 유효한 모델 ID를 chat 유형으로 등록한다. 중복 ID는 제거하며 빈 목록, 빈 ID, 문자열이 아닌 ID 또는 쉼표 포함 ID가 있으면 해당 Job 전체를 제외한다. 동일 URL을 ID별로 반복하여 static_backends/static_models/static_model_types의 위치를 일치시킨다. 예: `static_backends: http://IP:PORT,http://IP:PORT`, `static_models: flash,qwen4`, `static_model_types: chat,chat`. 검증 실패 Job은 제외하며 모든 Backend가 사라지면 sentinel을 게시한다. Router는 backends.json을 동적으로 로딩한다. Controller와 무관하게 수동 Job도 조건 충족 시 탐색할 수 있다.
 
 ## 6. Controller 기반 자동 배포
 
@@ -376,6 +450,7 @@ vi lsf-controller-test/desired.yaml
 services:
   - name: qwen-cpu-test
     profile: qwen2.5-0.5b-cpu.yaml
+    image: vllm-cpu.sif
     mode: cpu
     replicas: 1
     enabled: true
@@ -397,6 +472,7 @@ Profile을 사용하지 않으면 lsf_profile/env_profile을 null로 지정한�
 |---|---|
 | name | Controller의 고유 서비스 식별자 |
 | profile | Model Profile 전체 파일명 |
+| image | 선택적 SIF 파일명, image_dir 기준 |
 | mode / gpu_count | cpu 또는 gpu / GPU 수(1~8) |
 | replicas | 목표 활성 Job 수(0~8), PEND 포함 |
 | enabled | true 자동 관리, false 일시 중지 |
@@ -467,7 +543,7 @@ cat ./lsf-controller-test/state.json
 
 ### 6.5 배포 설정 변경 및 모델 삭제
 
-replicas, enabled, 재시도 및 유예 시간은 반복 실행 중 변경 가능하다. mode/profile/gpu_count 변경은 IDENTITY CHANGED, lsf_profile/env_profile/inline env 변경은 LAUNCH CONFIG CHANGED로 해당 서비스 관리가 중단된다. 기존 Job은 자동 종료되지 않는다. Profile 파일 내용 변경은 감지하지 않으므로 기존/신규 Job 간 설정 불일치가 발생할 수 있다.
+replicas, enabled, 재시도 및 유예 시간은 반복 실행 중 변경 가능하다. mode/profile/gpu_count 변경은 IDENTITY CHANGED, lsf_profile/env_profile/inline env/image 변경은 LAUNCH CONFIG CHANGED로 해당 서비스 관리가 중단된다. 기존 Job은 자동 종료되지 않는다. Profile 파일 내용 변경은 감지하지 않으므로 기존/신규 Job 간 설정 불일치가 발생할 수 있다.
 
 현재 안전한 설정 교체 절차:
 
@@ -491,7 +567,7 @@ model_list:
       api_key: EMPTY
 ```
 
-EMPTY는 인증 없는 테스트 Backend 예시이며 실제 인증 정책을 따른다. 기존 모델 항목을 덮어쓰지 않고 추가한다. 기존 ConfigMap 적용 및 LiteLLM Deployment 재시작 절차를 따른다. 신규 모델 자동 등록은 보류 상태다. 이미 등록된 동일 모델의 Replica 변화에는 LiteLLM 설정 변경이 필요 없다.
+HPC 전환 시 api_base를 `http://lsf-vllm-router.hpc.svc.cluster.local:8000/v1`로 변경한다. 복수 ID는 필요한 각 모델 alias를 LiteLLM에 별도로 등록한다. EMPTY는 인증 없는 테스트 Backend 예시이며 실제 인증 정책을 따른다. 기존 모델 항목을 덮어쓰지 않고 추가한다. 기존 ConfigMap 적용 및 LiteLLM Deployment 재시작 절차를 따른다. 신규 모델 자동 등록은 보류 상태다. 이미 등록된 동일 모델의 Replica 변화에는 LiteLLM 설정 변경이 필요 없다.
 
 ```csh
 kubectl exec -n test LITELLM_POD -- curl -sS http://127.0.0.1:4000/v1/models
@@ -525,7 +601,11 @@ GC는 기본 300초 간격으로 검사하고 DONE/EXIT/MISSING 상태 및 파�
 | replicas_satisfied | 목표 활성 Job 수 충족. PEND도 포함 |
 | disabled | 자동 관리 중지. 종료는 true/0 사용 |
 | IDENTITY CHANGED | mode/profile/gpu_count 변경 또는 구버전 state |
-| LAUNCH CONFIG CHANGED | LSF/ENV Profile 이름 또는 inline env 변경 |
+| LAUNCH CONFIG CHANGED | LSF/ENV Profile 이름, inline env 또는 image 변경 |
+| existing controller state is incompatible | 기존 상태와 설정 불일치. 삭제 완료 및 내부 파일 경로 확인 |
+| lsfctl 허가 거부 | chmod +x lsfctl, rehash 및 실행 경로 확인 |
+| Expected one chat model ID without commas | 구버전 watch.py 확인 및 ConfigMap 갱신 |
+| Expected non-empty chat model IDs without commas | /v1/models의 ID 유효성 확인 |
 | uncertain_submission_or_missing_confirmation | 미확정 제출 또는 Job 부재 확인 중 |
 | STATUS UNKNOWN | LSF 상태 조회 불확실. 중복 제출 방지를 위해 중지 |
 | MISSING_PENDING / STALE_REMOVED | 부재 연속 확인 / stale ID 제거 |
@@ -559,12 +639,13 @@ csh -x wrapper/run_vllm.sh qwen2.5-0.5b-cpu.yaml -l normal.csh -e cpu.env --subm
 
 API MVP 및 API 경유 종료 Job 복구, Controller 재시작 검증은 상단 참조.
 
-추가 검증: Scale-in 중 추론/streaming 유지, Router reload 순서, 중복 Controller, GC 정상 파일 보존, YAML 오류 복구, 24시간 안정성, GPU 실환경 및 Router 버전 회귀.
+추가 검증: 최신 완전 삭제 및 동일 이름 이미지 변경 재배포, 복수 ID별 실제 추론, test/hpc 동시 Discovery 및 전환, Scale-in 중 추론/streaming 유지, Router reload 순서, 중복 Controller, GC 정상 파일 보존, YAML 오류 복구, 24시간 안정성, GPU 실환경 및 Router 버전 회귀.
 
 현재 미구현 또는 보류: 자동 설정 교체/RollingUpdate, 수동 Job 인수, RUN 상태의 비정상 엔진 자동 재기동, 자동 brequeue 정책, Controller Kubernetes 이관, HA, 모니터링 통합, Redis, 메모리 자원 정책, 다중 노드 Ray, 신규 LiteLLM 모델 자동 등록. Router native health는 요청 분산에서 Backend를 제외할 수 있지만 LSF Job 자체를 복구하지 않는다.
 
 ## 11. 관련 문서
 
+- [최신 배포 및 운영 가이드](guide.md)
 - [전체 아키텍처 및 동작 원리](docs/architecture-flow.md)
 - [Discovery 및 Router 검증](docs/lsf-manager-test-steps.md)
 - [Self-healing 검증](docs/self-healing-test.md)
@@ -575,7 +656,7 @@ API MVP 및 API 경유 종료 Job 복구, Controller 재시작 검증은 상단 
 - [LiteLLM 통합 검증](docs/litellm-integration-test.md)
 - [Wrapper 초기 PoC 기록](wrapper/README.md) — 구버전 사용법 포함, 루트 README 우선.
 
-공개 저장소에는 실제 사내 경로, IP, 인증정보, settings.csh, 로컬 manifest, desired/state, Registry, 로그, 가중치 및 SIF를 커밋하지 않는다. 이 가이드는 저장소 코드와 현장 보고를 바탕으로 작성했으며 모든 예시 명령의 실제 HPC 재실행을 의미하지 않는다.
+공개 저장소에는 실제 사내 경로, IP, 인증정보, lsfctl.env, settings.csh, 로컬 manifest, desired/state, Registry, 로그, 가중치 및 SIF를 커밋하지 않는다. 이 가이드는 저장소 코드와 현장 보고를 바탕으로 작성했으며 모든 예시 명령의 실제 HPC 재실행을 의미하지 않는다.
 
 ### 삭제 기능 변경 검증 안내
 
